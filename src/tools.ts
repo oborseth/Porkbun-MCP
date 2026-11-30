@@ -2771,7 +2771,7 @@ const rollback_cloudflare_domain: Tool = {
 const disconnect_cloudflare: Tool = {
   name: "disconnect_cloudflare",
   description:
-    "Remove this account's stored Cloudflare connection. Domains already moved stay on Cloudflare and keep resolving — this only stops Porkbun making further changes on the customer's behalf. Reconnecting requires the human browser authorization again, so confirm before calling.",
+    "Remove this account's stored Cloudflare connection. Domains already moved stay on Cloudflare and keep resolving — this only stops Porkbun making further changes on the customer's behalf. Reconnecting requires the human browser authorization again, so confirm before calling. It is account-wide, so a connection or key restricted to particular domains cannot do it and gets DOMAIN_NOT_ALLOWED.",
   inputSchema: { dry_run: z.boolean().optional().describe("Validate without disconnecting.") },
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
   handler: async (config, args) => {
