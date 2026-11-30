@@ -2298,7 +2298,7 @@ const wordpress_upload_media: Tool = {
 const create_wp_credentials: Tool = {
   name: "create_wp_credentials",
   description:
-    "For agents that make their own HTTP requests (scripts, Claude Code): WordPress REST API credentials for a Cloud for WordPress site. To edit content from here, use wordpress_request and wordpress_upload_media instead: they need no credentials. Mints a WordPress Application Password for the site so you can drive it over the WP REST API at https://<domain>/wp-json/ using HTTP Basic auth. The password is returned ONCE (WordPress stores only a hash) — save it immediately. Defaults to a dedicated least-privilege `porkbun-agent` user with the `editor` role (created on first use), which can manage content but cannot install code. `role: \"administrator\"` grants FULL site control including plugin installation (i.e. arbitrary code execution on the site) and therefore requires `acknowledge_full_access: true` — only request it if the user explicitly asked for admin-level access. The site must be provisioned and ACTIVE (poll get_hosting) — this works on any Cloud for WordPress site in the account however it was provisioned, but free $0 preview sites are excluded. Revoke any time with delete_wp_credentials. Rate limit: 20 mints per account per hour.",
+    "For agents that make their own HTTP requests (scripts, Claude Code): WordPress REST API credentials for a Cloud for WordPress site. To edit content from here, use wordpress_request and wordpress_upload_media instead: they need no credentials. Mints a WordPress Application Password for the site so you can drive it over the WP REST API at https://<domain>/wp-json/ using HTTP Basic auth. The password is returned ONCE (WordPress stores only a hash) — save it immediately. Defaults to a dedicated least-privilege `porkbun-agent` user with the `editor` role (created on first use), which can manage content but cannot install code. `role: \"administrator\"` grants FULL site control including plugin installation (i.e. arbitrary code execution on the site) and therefore requires `acknowledge_full_access: true` — only request it if the user explicitly asked for admin-level access. The site must be provisioned and ACTIVE (poll get_hosting) — this works on any Cloud for WordPress site in the account however it was provisioned, but free $0 preview sites are excluded. Revoke any time with delete_wp_credentials, using the `uuid` this returns. Rate limit: 20 mints per account per hour. If you are working through a shared site key, `administrator` is refused (SHARE_CANNOT_MINT_ADMIN) because the password would outlive the share: use `editor`, which is deleted when the share ends, or wordpress_request with as_administrator.",
   inputSchema: {
     domain: z.string().min(3).describe("Domain whose WordPress site to mint credentials for."),
     role: z.enum(["editor", "administrator"]).optional().describe("`editor` (default) = content only, recommended for agents. `administrator` = full control incl. plugin install; requires acknowledge_full_access."),
@@ -2324,7 +2324,7 @@ const list_wp_credentials: Tool = {
     "CLOUD FOR WORDPRESS ONLY. List the WordPress application passwords on a domain's site (uuid, name, created, last used) so you can audit them or pick one to revoke. Metadata only — the passwords themselves can never be re-read.",
   inputSchema: {
     domain: z.string().min(3).describe("Domain whose WordPress site to inspect."),
-    wp_user: z.string().optional().describe("WordPress username (defaults to the dedicated `porkbun-agent` user)."),
+    wp_user: z.string().optional().describe("WordPress username. Leave out to cover the `porkbun-agent` user and every administrator on the site; each credential says which user holds it."),
   },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   handler: async (config, args) => {
@@ -2342,7 +2342,7 @@ const delete_wp_credentials: Tool = {
     domain: z.string().min(3).describe("Domain whose WordPress site to revoke on."),
     uuid: z.string().optional().describe("The application password uuid to revoke."),
     all: z.boolean().optional().describe("Revoke every application password for the user."),
-    wp_user: z.string().optional().describe("WordPress username (defaults to `porkbun-agent`)."),
+    wp_user: z.string().optional().describe("WordPress username. Leave out to cover the `porkbun-agent` user and every administrator on the site."),
     dry_run: z.boolean().optional().describe("Validate without revoking."),
   },
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
@@ -3358,7 +3358,7 @@ const list_site_shares: Tool = {
 const revoke_site_share: Tool = {
   name: "revoke_site_share",
   description:
-    "End a site share by `id` (from list_site_shares). If the link has not been used, it stops working. If the other person already connected, their key is disabled and their app or agent loses access within seconds. Confirm with the user first.",
+    "End a site share by `id` (from list_site_shares). If the link has not been used, it stops working. If the other person already connected, their key is disabled and their app or agent loses access within seconds. Ending it also deletes any WordPress application password that share created (on the live site and on a staging copy made during the share) and resets the staging site's gate password; the staging copy itself is kept. Confirm with the user first.",
   inputSchema: {
     id: z.number().int().describe("The share id from list_site_shares."),
     dry_run: z.boolean().optional().describe("Show what would be revoked, without revoking it."),
