@@ -214,7 +214,7 @@ Use a **sandbox API key** (public key prefixed `pk1_sb_`, secret `sk1_sb_`) and 
 
 | Tool | Description |
 |---|---|
-| `request_api_key` | Start creating a live API key the account holder approves in the browser (optionally with only some permissions); returns the approval link |
+| `request_api_key` | Start creating a live API key the account holder approves in the browser (optionally with only some permissions, or limited to some domains); returns the approval link |
 | `retrieve_api_key` | After approval, collect the new key pair once |
 | `revoke_api_key` | Permanently revoke the key this server is using (only that key) |
 | `share_site_access` | Let someone else and their AI agent run one domain's website: returns an approval link; once the account holder approves on porkbun.com, a one-time share link, QR code, share code and handoff prompt |
@@ -315,7 +315,7 @@ For the local server, most MCP-aware editors use the same `mcpServers` config bl
 
 Create API keys at [porkbun.com/account/api](https://porkbun.com/account/api). You'll need both the public key (`pk1_…`) and the secret key (`sk1_…`).
 
-Or let the assistant get one: the server starts without keys, and `request_api_key` (no credentials needed) returns a link where you approve a new key, optionally with only some permissions; `retrieve_api_key` then hands the assistant the key pair once. Put it in the config below and restart the server.
+Or let the assistant get one: the server starts without keys, and `request_api_key` (no credentials needed) returns a link where you approve a new key, optionally with only some permissions or limited to some domains; `retrieve_api_key` then hands the assistant the key pair once. Put it in the config below and restart the server.
 
 By default, API access is opt-in per domain. To use the API to manage all your domains, enable the "Opt In All Domains" toggle in the same settings page. Otherwise you'll need to enable API access for each domain individually under Domain Management.
 
