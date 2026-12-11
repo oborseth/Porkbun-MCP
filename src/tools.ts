@@ -1354,7 +1354,7 @@ const transfer_domain: Tool = {
 const update_auto_renew: Tool = {
   name: "update_auto_renew",
   description:
-    "Turn auto-renewal on or off for a domain in the authenticated account. When auto-renew is on, Porkbun automatically charges your account credit at expiration. When off, you must manually renew or the domain expires. Idempotent.",
+    "Turn auto-renewal on or off for a domain in the authenticated account. When auto-renew is on, Porkbun automatically charges your account credit at expiration. When off, you must manually renew or the domain expires. Turning it ON needs the purchase permission (it sets up renewal charges); a key or connection without it gets INSUFFICIENT_SCOPE, so ask the account holder to turn it on at porkbun.com. Idempotent.",
   inputSchema: {
     domain: z.string().min(3).describe("Domain to update, e.g. `example.com`"),
     status: z
@@ -2248,7 +2248,8 @@ const wordpress_request: Tool = {
     "- new post: POST /wp/v2/posts with body {\"title\": \"...\", \"content\": \"...\", \"status\": \"draft\"} (draft first, publish when the user says so)\n" +
     "- menus: /wp/v2/navigation, /wp/v2/menu-items; search: GET /wp/v2/search?search=...\n" +
     "- widgets (classic themes, e.g. a footer): GET /wp/v2/sidebars first for the real widget-area ids, then POST /wp/v2/widgets with that `sidebar` id. Without a valid `sidebar`, WordPress still answers 201 but parks the widget in Inactive widgets, so check the sidebar afterwards. Block themes have no widget areas: edit the footer template part (/wp/v2/template-parts) instead.\n" +
-    "It acts as the `porkbun-agent` WordPress editor by default (pages, posts, media, comments). Site settings (title, tagline, homepage), plugins, themes and users need `as_administrator: true` with `acknowledge_full_access: true`; ask the user first. Use _fields and per_page to keep answers small. Show the user what will change before overwriting a page, and offer create_wordpress_backup before big edits. Images: upload with wordpress_upload_media, then use its id or url. WordPress's own errors come back as WP_REST_ERROR with httpStatus and its message.",
+    "It acts as the `porkbun-agent` WordPress editor by default (pages, posts, media, comments). Site settings (title, tagline, homepage), plugins, themes and users need `as_administrator: true` with `acknowledge_full_access: true`; ask the user first. Use _fields and per_page to keep answers small. Show the user what will change before overwriting a page, and offer create_wordpress_backup before big edits. Images: upload with wordpress_upload_media, then use its id or url. WordPress's own errors come back as WP_REST_ERROR with httpStatus and its message." +
+    " A key shared to run one site can't create or change WordPress users or application passwords here (use create_wp_credentials).",
   inputSchema: {
     domain: z.string().min(3).describe("The domain of the Cloud for WordPress site, e.g. `example.com`."),
     method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]).optional().describe("HTTP method (default GET). POST updates an existing item when the path has its id."),
@@ -2362,19 +2363,26 @@ const delete_wp_credentials: Tool = {
 const delete_hosting: Tool = {
   name: "delete_hosting",
   description:
-    "Deprovision (cancel) hosting on a domain now; teardown is scheduled by Porkbun. A paid Link in Bio page is taken down too; its content is archived (support can restore it), and create_link_in_bio starts a new free page from placeholder content. A free Link in Bio page can't be cancelled (NOT_SUPPORTED_FOR_PRODUCT). Note: the domain has already used its one free trial, so provisioning it again later will be charged (no second free trial). To let a plan run to the end of its term instead, use update_hosting_auto_renew with auto_renew false.",
-  inputSchema: { domain: z.string().min(3).describe("Domain to deprovision hosting for.") },
+    "Deprovision (cancel) hosting on a domain now; teardown is scheduled by Porkbun. Requires `confirm` set to the domain name, after checking with the account holder; the account holder is emailed. A paid Link in Bio page is taken down too; its content is archived (support can restore it), and create_link_in_bio starts a new free page from placeholder content. A free Link in Bio page can't be cancelled (NOT_SUPPORTED_FOR_PRODUCT). Note: the domain has already used its one free trial, so provisioning it again later will be charged (no second free trial). To let a plan run to the end of its term instead, use update_hosting_auto_renew with auto_renew false.",
+  inputSchema: {
+    domain: z.string().min(3).describe("Domain to deprovision hosting for."),
+    confirm: z.string().optional().describe("The domain name again, to confirm. Ask the account holder first: cancelling is immediate and hosting it again is charged. Without it nothing is cancelled (CONFIRMATION_REQUIRED)."),
+    dry_run: z.boolean().optional().describe("Preview without cancelling."),
+  },
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
   handler: async (config, args) => {
     const domain = String(args.domain).toLowerCase();
-    return await call(config, `/hosting/delete/${encodeURIComponent(domain)}`, { method: "POST", idempotent: true });
+    const body: Record<string, unknown> = {};
+    if (args.confirm) body.confirm = String(args.confirm).toLowerCase();
+    if (args.dry_run) body.dryRun = true;
+    return await call(config, `/hosting/delete/${encodeURIComponent(domain)}`, { method: "POST", idempotent: true, body });
   },
 };
 
 const update_hosting_auto_renew: Tool = {
   name: "update_hosting_auto_renew",
   description:
-    "Turn auto-renew on or off for a domain's paid hosting (Secure Static Hosting, Cloud for WordPress or Link in Bio), the same switch as on the website. Off: the plan stays active until its expireDate and is not charged again (a trial ends without a charge); after that the hosting is removed (a Link in Bio page is taken down; its content is archived). On: it renews at the plan price. The response's `message` says what happens next; tell the user. Free plans never renew (NOT_SUPPORTED_FOR_PRODUCT). get_hosting shows the current setting.",
+    "Turning it ON needs the purchase permission (it leads to a charge); without it you get INSUFFICIENT_SCOPE. Turn auto-renew on or off for a domain's paid hosting (Secure Static Hosting, Cloud for WordPress or Link in Bio), the same switch as on the website. Off: the plan stays active until its expireDate and is not charged again (a trial ends without a charge); after that the hosting is removed (a Link in Bio page is taken down; its content is archived). On: it renews at the plan price. The response's `message` says what happens next; tell the user. Free plans never renew (NOT_SUPPORTED_FOR_PRODUCT). get_hosting shows the current setting.",
   inputSchema: {
     domain: z.string().min(3).describe("Domain whose hosting this is."),
     auto_renew: z.boolean().describe("true to renew automatically, false to let the plan end at its expireDate."),
