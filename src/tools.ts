@@ -2017,9 +2017,9 @@ const list_hosting_plans: Tool = {
 const create_hosting: Tool = {
   name: "create_hosting",
   description:
-    "Provision hosting for a domain in the account — Secure Static Hosting, Cloud for WordPress (a managed WordPress site), or a paid Link in Bio page, chosen by `sku`. The domain's FIRST provision starts a 15-day FREE trial that auto-renews at the plan price ($3/mo or $30/yr) when it ends; a re-provision after deprovision is charged to account credit (one free trial per domain). Provisioning switches the domain to Porkbun nameservers if it isn't already — set `agree_to_nameserver_change: true` to allow that. You MUST echo the plan's price in `acknowledged_cost_cents` (from list_hosting_plans) so the human is told about the auto-renew/charge. Use `dry_run` to preview. The call itself can take 30 seconds or more while the site is set up; wait for it rather than retrying. Provisioning can also be async: `status` may be PENDING — poll get_hosting until ACTIVE before deploying. For a WordPress plan, the file tools (deploy_site/list_hosting_files/…) do NOT apply — manage the site through WordPress instead, using create_wp_credentials to get REST API credentials.\n\nA paid re-provision is a purchase like any other: " + FUNDING_LOCAL + PAY_WITH_USDC_NOTE + PAY_WITH_CARD_NOTE,
+    "Provision hosting for a domain in the account — Secure Static Hosting, Cloud for WordPress (a managed WordPress site), or a paid Link in Bio page, chosen by `sku`. The domain's FIRST provision starts a 15-day FREE trial that auto-renews at the plan price ($3/mo or $30/yr) when it ends; a re-provision after deprovision is charged to account credit (one free trial per domain). Provisioning switches the domain to Porkbun nameservers if it isn't already — set `agree_to_nameserver_change: true` to allow that. You MUST echo the plan's price in `acknowledged_cost_cents` (from list_hosting_plans) so the human is told about the auto-renew/charge. Use `dry_run` to preview. The call itself can take 30 seconds or more while the site is set up; wait for it rather than retrying. Provisioning can also be async: `status` may be PENDING — poll get_hosting until ACTIVE before deploying. One domain can run several sites: every hosting, WordPress and Link in Bio tool takes a subdomain with its own plan (`docs.example.com`) the same way it takes a domain. On a subdomain: paid plans only; static hosting and Link in Bio need the PARENT domain on Porkbun nameservers or the call answers PARENT_NAMESERVERS_REQUIRED with nothing ordered (retrying won't help: ask the user about moving the parent's nameservers, or use Cloud for WordPress, which works anywhere); and if A/AAAA/CNAME/ALIAS records already sit at that name, setup would replace them, so the call answers DNS_CHANGE_CONFIRMATION_REQUIRED listing them in `dnsChanges.recordsReplaced` with nothing created or charged. Tell the user what stops working there, and only with their OK call again with `confirm_dns_changes: true` (`dry_run` shows the list up front as `confirmationRequired`). For a WordPress plan, the file tools (deploy_site/list_hosting_files/…) do NOT apply — manage the site through WordPress instead, using create_wp_credentials to get REST API credentials.\n\nA paid re-provision is a purchase like any other: " + FUNDING_LOCAL + PAY_WITH_USDC_NOTE + PAY_WITH_CARD_NOTE,
   inputSchema: {
-    domain: z.string().min(3).describe("Domain to provision hosting for, e.g. `example.com`."),
+    domain: z.string().min(3).describe("Domain to provision hosting for, e.g. `example.com`, or a subdomain of one in the account (`blog.example.com`), which gets its own plan. A subdomain takes paid plans only; `www.` is refused; `agree_to_nameserver_change` never changes a parent's nameservers."),
     sku: z
       .string()
       .describe("The hosting plan SKU to provision. Discover the provisionable SKUs (and each one's price/interval/trial) via list_hosting_plans, then pass the row's `sku`. Secure Static Hosting: `PIXIESECURESTATICM2` ($3.00/mo) / `PIXIESECURESTATICY2` ($30.00/yr). Cloud for WordPress: `CLOUDWORDPRESSM1` ($12.00/mo) / `CLOUDWORDPRESSY1` ($120.00/yr) and the Pro/Business tiers. Link in Bio: `PIXIELINKSM1` ($3.00/mo) / `PIXIELINKSY1` ($30.00/yr); over a free Link in Bio page this upgrades it and keeps its content, then edit it with the *_link_in_bio tools."),
@@ -2027,6 +2027,7 @@ const create_hosting: Tool = {
     acknowledged_cost: legacyCents("acknowledged_cost_cents"),
     agree_to_terms: z.literal("yes").describe('Must be "yes".'),
     agree_to_nameserver_change: z.boolean().optional().describe("Set true to allow switching the domain to Porkbun nameservers (required when it isn't already on them)."),
+    confirm_dns_changes: z.boolean().optional().describe("Subdomain only. Set only after the user agreed to the DNS records a `DNS_CHANGE_CONFIRMATION_REQUIRED` result listed in `dnsChanges.recordsReplaced`: setup replaces them."),
     dry_run: z.boolean().optional().describe("Validate + preview without provisioning or charging."),
     ...PAY_WITH_USDC_PARAMS,
   },
@@ -2035,6 +2036,7 @@ const create_hosting: Tool = {
     const domain = String(args.domain).toLowerCase();
     const body: Record<string, unknown> = { sku: args.sku, acknowledgedCost: pickCents(args, "acknowledged_cost_cents", "acknowledged_cost", true), agreeToTerms: args.agree_to_terms };
     if (args.agree_to_nameserver_change) body.agreeToNameserverChange = true;
+    if (args.confirm_dns_changes) body.confirmDnsChanges = true;
     if (args.dry_run) body.dryRun = true;
     return await purchase(config, `/hosting/create/${encodeURIComponent(domain)}`, body, args, true);
   },
@@ -2948,7 +2950,7 @@ const delete_cloudflare_record: Tool = {
 // A single page of links on a domain (EASY_LINKS, edited on porkbun.com too). Free page:
 // create_link_in_bio. Paid plans: create_hosting with sku PIXIELINKSM1 / PIXIELINKSY1.
 
-const LIB_DOMAIN = z.string().min(3).describe("Domain whose Link in Bio page this is, e.g. `example.com`.");
+const LIB_DOMAIN = z.string().min(3).describe("Domain whose Link in Bio page this is, e.g. `example.com`, or a subdomain with its own paid Link in Bio plan (`link.example.com`).");
 const LIB_DRY_RUN = z.boolean().optional().describe("Validate and preview without changing anything.");
 const libPost = (config: Parameters<Tool["handler"]>[0], endpoint: string, domain: unknown, body: Record<string, unknown>, dryRun: unknown) =>
   call(config, `/linkinbio/${endpoint}/${encodeURIComponent(String(domain).toLowerCase())}`, { method: "POST", idempotent: true, body: dryRun ? { ...body, dryRun: true } : body });
@@ -2991,7 +2993,7 @@ const get_link_in_bio: Tool = {
 const create_link_in_bio: Tool = {
   name: "create_link_in_bio",
   description:
-    "Turn on a FREE Link in Bio page served on the domain itself (up to 50 links; no scheduling, animation, passcode protection or analytics IDs). Nothing is charged. It starts with a placeholder title, bio and link: replace them with update_link_in_bio_profile, edit_link_in_bio_link and add_link_in_bio_link. The page needs Porkbun nameservers: if the domain uses others the call returns NAMESERVER_CHANGE_REQUIRED, so ask the user and resend with `agree_to_nameserver_change: true`. Replaces a free WordPress preview on the domain, never real hosting. Check get_link_in_bio first: many .com domains already have a free page. For 1000 links and every feature, a paid plan is bought with create_hosting (sku PIXIELINKSM1 $3/mo or PIXIELINKSY1 $30/yr), which upgrades a free page and keeps its content.",
+    "Turn on a FREE Link in Bio page served on the domain itself (a subdomain needs a paid plan: use create_hosting with a Link in Bio sku) (up to 50 links; no scheduling, animation, passcode protection or analytics IDs). Nothing is charged. It starts with a placeholder title, bio and link: replace them with update_link_in_bio_profile, edit_link_in_bio_link and add_link_in_bio_link. The page needs Porkbun nameservers: if the domain uses others the call returns NAMESERVER_CHANGE_REQUIRED, so ask the user and resend with `agree_to_nameserver_change: true`. Replaces a free WordPress preview on the domain, never real hosting. Check get_link_in_bio first: many .com domains already have a free page. For 1000 links and every feature, a paid plan is bought with create_hosting (sku PIXIELINKSM1 $3/mo or PIXIELINKSY1 $30/yr), which upgrades a free page and keeps its content.",
   inputSchema: {
     domain: LIB_DOMAIN,
     agree_to_nameserver_change: z.boolean().optional().describe("Allow switching the domain to Porkbun nameservers (needed when it uses others). Ask the user first."),
