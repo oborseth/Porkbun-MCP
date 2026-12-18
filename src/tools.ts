@@ -1879,7 +1879,7 @@ const renew_mailbox: Tool = {
 const set_email_password: Tool = {
   name: "set_email_password",
   description:
-    "Change the password of an email hosting mailbox (an active one, from `list_mailboxes`). The new password needs 12-72 characters with an upper case letter, a lower case letter, a number and a special character. Only change a password the user asked to change, and give the new one to them.",
+    "Change the password of an email hosting mailbox (an active one, from `list_mailboxes`). The new password needs 12-72 characters with an upper case letter, a lower case letter, a number and a special character. Only change a password the user asked to change, and give the new one to them. On a connection with limited access (\"Manage, but no purchases\") it works only on mailboxes that connection set up (setup_mailbox); for any other mailbox it returns INSUFFICIENT_SCOPE and nothing is changed. Do not retry: the user can change it in Email Hosting on porkbun.com (https://porkbun.com/account/emailhosting/), or reconnect with Full access.",
   inputSchema: {
     email_address: z.string().min(3).describe("The mailbox's full address, e.g. `me@example.com`."),
     password: z.string().min(12).describe("The new password."),
@@ -2415,7 +2415,7 @@ const get_webhook_event_types: Tool = {
 const list_webhooks: Tool = {
   name: "list_webhooks",
   description:
-    "List the webhook endpoints registered on the authenticated account. Each endpoint includes its id, URL, subscribed events, status (ACTIVE|DISABLED), consecutive failure count, last success/failure timestamps, last error, and (for keys with full access or the account scope; omitted for read-only keys) its signing secret. Porkbun POSTs a signed JSON payload to each endpoint when subscribed events occur; deliveries are signed with the endpoint's secret via HMAC-SHA256 over `{timestamp}.{rawBody}` and sent in the `X-Porkbun-Signature` header.",
+    "List the webhook endpoints registered on the authenticated account. Each endpoint includes its id, URL, subscribed events, status (ACTIVE|DISABLED), consecutive failure count, last success/failure timestamps, last error, and (for keys with full access or the account scope; omitted for read-only keys) its signing secret. Porkbun POSTs a signed JSON payload to each endpoint when subscribed events occur; deliveries are signed with the endpoint's secret via HMAC-SHA256 over `{timestamp}.{rawBody}` and sent in the `X-Porkbun-Signature` header. On a connection with limited access (\"Manage, but no purchases\"), `secret` is shown only for webhooks that connection created; for the others it is omitted. That is expected, not an error.",
   inputSchema: {},
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   handler: async (config) => {
@@ -2426,7 +2426,7 @@ const list_webhooks: Tool = {
 const get_webhook: Tool = {
   name: "get_webhook",
   description:
-    "Fetch a single webhook endpoint by its numeric id, with its delivery health (consecutive failures, last success/failure) and, for keys with full access or the account scope, its signing secret (omitted for read-only keys).",
+    "Fetch a single webhook endpoint by its numeric id, with its delivery health (consecutive failures, last success/failure) and, for keys with full access or the account scope, its signing secret (omitted for read-only keys). On a connection with limited access (\"Manage, but no purchases\"), `secret` is shown only for a webhook that connection created.",
   inputSchema: {
     id: z.number().int().positive().describe("The webhook endpoint id (from list_webhooks or create_webhook)."),
   },
@@ -2467,7 +2467,7 @@ const create_webhook: Tool = {
 const update_webhook: Tool = {
   name: "update_webhook",
   description:
-    "Update a webhook endpoint. Only the supplied fields change. Set `status` to `DISABLED` to pause deliveries or `ACTIVE` to resume (resuming also clears the consecutive-failure counter). A replacement `url` must satisfy the same public-HTTPS rules as create_webhook. Idempotent. Calls the Porkbun Webhooks API (https://porkbun.com/llms/webhooks).",
+    "Update a webhook endpoint. Only the supplied fields change. Set `status` to `DISABLED` to pause deliveries or `ACTIVE` to resume (resuming also clears the consecutive-failure counter). A replacement `url` must satisfy the same public-HTTPS rules as create_webhook. Idempotent. Calls the Porkbun Webhooks API (https://porkbun.com/llms/webhooks). On a connection with limited access (\"Manage, but no purchases\") this works only on webhooks that connection created; for any other it returns INSUFFICIENT_SCOPE (`requiredScope: \"full\"`) and nothing is changed. Do not retry: tell the user they can do it at https://porkbun.com/account/api, or reconnect with Full access.",
   inputSchema: {
     id: z.number().int().positive().describe("The webhook endpoint id."),
     url: z.string().url().optional().describe("New HTTPS URL. Same rules as create_webhook: port 443, publicly resolvable hostname, no embedded credentials."),
@@ -2489,7 +2489,7 @@ const update_webhook: Tool = {
 const rotate_webhook_secret: Tool = {
   name: "rotate_webhook_secret",
   description:
-    "Generate a new signing secret for a webhook endpoint and return the endpoint with the new secret. Deliveries are signed with the new secret immediately, so update your verifier as part of the same operation.",
+    "Generate a new signing secret for a webhook endpoint and return the endpoint with the new secret. Deliveries are signed with the new secret immediately, so update your verifier as part of the same operation. On a connection with limited access (\"Manage, but no purchases\") this works only on webhooks that connection created; for any other it returns INSUFFICIENT_SCOPE (`requiredScope: \"full\"`) and nothing is changed. Do not retry: tell the user they can do it at https://porkbun.com/account/api, or reconnect with Full access.",
   inputSchema: {
     id: z.number().int().positive().describe("The webhook endpoint id."),
     dry_run: z.boolean().optional().describe("If true, validate only \u2014 returns wouldSucceed and changes nothing."),
@@ -2517,7 +2517,7 @@ const test_webhook: Tool = {
 const delete_webhook: Tool = {
   name: "delete_webhook",
   description:
-    "Delete a webhook endpoint by id. Deliveries stop immediately. Idempotent in effect: deleting a non-existent endpoint returns an error you can safely ignore.",
+    "Delete a webhook endpoint by id. Deliveries stop immediately. Idempotent in effect: deleting a non-existent endpoint returns an error you can safely ignore. On a connection with limited access (\"Manage, but no purchases\") this works only on webhooks that connection created; for any other it returns INSUFFICIENT_SCOPE (`requiredScope: \"full\"`) and nothing is changed. Do not retry: tell the user they can do it at https://porkbun.com/account/api, or reconnect with Full access.",
   inputSchema: {
     id: z.number().int().positive().describe("The webhook endpoint id to delete."),
     dry_run: z.boolean().optional().describe("If true, validate only \u2014 returns wouldSucceed and changes nothing."),
