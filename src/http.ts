@@ -339,7 +339,15 @@ function describeResponse(raw: string, ev: UsageEvent, keepMessages: boolean) {
 
 const server = http.createServer(async (req, res) => {
   const started = Date.now();
-  const url = new URL(req.url || "/", PUBLIC_URL);
+  // A request-target Node accepts but WHATWG URL rejects ("//", "http://", "//[::1") used to throw
+  // here, outside the try below: an unhandled rejection that exits Node 22, so one request killed
+  // the process and ten in a minute stopped systemd restarting it (bug bounty HS 3550424873).
+  let url: URL;
+  try {
+    url = new URL(req.url || "/", PUBLIC_URL);
+  } catch {
+    return send(res, 400, { error: "bad_request" });
+  }
   const path = url.pathname.replace(/\/+$/, "") || "/";
 
   let ev: UsageEvent | null = null;
@@ -503,6 +511,11 @@ const server = http.createServer(async (req, res) => {
     console.error(`${new Date().toISOString()} error on ${req.method} ${path}:`, err instanceof Error ? err.message : err);
     if (!res.headersSent) send(res, 500, { error: "server_error" });
   }
+});
+
+// Backstop: no single request's error may take the connector down for everyone. Log and keep serving.
+process.on("unhandledRejection", (err) => {
+  console.error(`${new Date().toISOString()} unhandledRejection:`, err instanceof Error ? err.message : err);
 });
 
 server.listen(PORT, HOST, () => {
