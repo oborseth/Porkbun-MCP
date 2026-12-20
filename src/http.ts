@@ -49,6 +49,7 @@ const PRM_BASE = `${PUBLIC_URL}/.well-known/oauth-protected-resource`;
 const prmUrlFor = (p: Profile) => (p.path === "/mcp" ? PRM_BASE : `${PRM_BASE}${p.path}`);
 const SCOPES = ["api", "offline_access"];
 const MAX_BODY = 1024 * 1024;
+const MAX_BATCH = 20;
 const TOKEN_CACHE_MS = 30_000;
 // OpenAI's app-directory domain verification: the portal issues a token that
 // must be served, alone and verbatim, at /.well-known/openai-apps-challenge on
@@ -412,8 +413,11 @@ const server = http.createServer(async (req, res) => {
         return send(res, (e as Error).message === "too_large" ? 413 : 400, { error: (e as Error).message });
       }
       const msgs = Array.isArray(body) ? body : body ? [body] : [];
+      // Exactly one message: each tools/list answer is the whole catalogue (~0.3 MB), so a batch
+      // of them let one small anonymous request make the connector build hundreds of MB while
+      // every other user waited (500 in a batch: 140 MB, 9 s). Real clients never batch this.
       anonymousList =
-        msgs.length > 0 &&
+        msgs.length === 1 &&
         msgs.every((m) => !!m && typeof m === "object" && (m as { method?: unknown }).method === "tools/list");
     }
 
@@ -452,6 +456,11 @@ const server = http.createServer(async (req, res) => {
         ev.reason = (e as Error).message;
         return send(res, (e as Error).message === "too_large" ? 413 : 400, { error: (e as Error).message });
       }
+    }
+    // A JSON-RPC batch is answered in one response built in memory: cap it for everyone.
+    if (Array.isArray(body) && body.length > MAX_BATCH) {
+      ev.reason = "batch_too_large";
+      return send(res, 400, { error: "batch_too_large", max: MAX_BATCH });
     }
     describeRequest(body, ev);
 
