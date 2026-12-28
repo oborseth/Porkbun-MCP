@@ -349,7 +349,13 @@ const server = http.createServer(async (req, res) => {
   } catch {
     return send(res, 400, { error: "bad_request" });
   }
-  const path = url.pathname.replace(/\/+$/, "") || "/";
+  // Trailing slashes trimmed by hand: /\/+$/ backtracks quadratically on a long run
+  // of slashes followed by anything else, and the request path is the caller's
+  // (about 16 KB of it fits in a request line: a few hundred ms per request, with
+  // no credential needed). Same flaw as docPathForTopic in tools.ts (2026-12-28).
+  let pathEnd = url.pathname.length;
+  while (pathEnd > 0 && url.pathname.charCodeAt(pathEnd - 1) === 47) pathEnd--;
+  const path = url.pathname.slice(0, pathEnd) || "/";
 
   let ev: UsageEvent | null = null;
 

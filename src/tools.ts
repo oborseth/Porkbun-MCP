@@ -2585,7 +2585,16 @@ const resend_webhook: Tool = {
 // Map a friendly topic name to its docs path. Per-topic pages live at
 // /llms/<tag>; a few aliases point at the overview / full reference / index.
 function docPathForTopic(topic: string): string {
-  const t = topic.trim().toLowerCase().replace(/^\/+|\/+$/g, "");
+  // Leading and trailing slashes are trimmed by hand. The regex this replaces
+  // (/^\/+|\/+$/g) backtracks quadratically on a long run of slashes that is not
+  // at the end of the string: 80,000 of them held the single Node process of the
+  // hosted connector for about 12 seconds (bug bounty, 2026-12-28).
+  let t = topic.trim().toLowerCase();
+  let start = 0;
+  let end = t.length;
+  while (start < end && t.charCodeAt(start) === 47) start++;
+  while (end > start && t.charCodeAt(end - 1) === 47) end--;
+  t = t.slice(start, end);
   if (t === "" || t === "index" || t === "topics") return "/llms";
   if (t === "overview" || t === "llms" || t === "llms.txt") return "/llms.txt";
   if (t === "full" || t === "all" || t === "everything" || t === "reference") return "/llms-full.txt";
@@ -2614,6 +2623,7 @@ const read_doc: Tool = {
     topic: z
       .string()
       .min(1)
+      .max(120)
       .describe("Doc topic, e.g. `dns`, `webhooks`, `domain`; or `overview` / `full` / `index`."),
   },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -2636,7 +2646,7 @@ const search_docs: Tool = {
   description:
     "Keyword-search the full Porkbun API reference and return the most relevant sections (endpoints/topics) as Markdown. Use for 'how do I…' questions — e.g. 'verify a webhook signature', 'register a domain with dry run', 'set a TXT record'. Returns the best-matching sections with their headings; follow up with read_doc for a full topic page. Searches Porkbun's own docs only.",
   inputSchema: {
-    query: z.string().min(2).describe("What you're looking for, e.g. `dry run register` or `webhook signature`."),
+    query: z.string().min(2).max(300).describe("What you're looking for, e.g. `dry run register` or `webhook signature`. Up to 300 characters."),
     limit: z
       .number()
       .int()
@@ -2658,7 +2668,11 @@ const search_docs: Tool = {
       .toLowerCase()
       .split(/\s+/)
       .map((w) => w.replace(/[^a-z0-9.\/_-]/g, ""))
-      .filter((w) => w.length > 1);
+      .filter((w) => w.length > 1)
+      // Every term is scanned against every section of the reference, so the number
+      // of terms is bounded as well as the query length: a 900 KB query was 300,000
+      // terms and blocked the hosted connector for seconds (bug bounty, 2026-12-28).
+      .slice(0, 24);
 
     const scored = sections
       .map((body) => {
