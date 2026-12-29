@@ -53,6 +53,15 @@ build_and_restart() {
 	as_svc npm run build
 	as_svc npm prune --omit=dev --no-audit --no-fund
 	[ -f "$APP/dist/http.js" ] || return 1
+	# A commit from before the second process existed (a rollback to one) has no --port
+	# argument: its second unit would fight the first for the same port, for ever. Take the
+	# second process out and carry on with one.
+	if [ -n "$SECOND_PORT" ] && ! grep -q -- '--port=' "$APP/src/http.ts"; then
+		log "This commit has no --port support: running one process"
+		systemctl disable --now "$SVC-2" >/dev/null 2>&1 || true
+		rm -f "/etc/systemd/system/$SVC-2.service"
+		SECOND_PORT=""
+	fi
 	# The unit ships in the repo; pick up any change to it.
 	install -m 0644 "$APP/deploy/porkbun-mcp.service" "/etc/systemd/system/$SVC.service"
 	if [ -n "$SECOND_PORT" ]; then
@@ -86,6 +95,19 @@ g fetch --tags --prune origin
 NEW="$(g rev-parse --verify "$TARGET^{commit}")" || die "unknown target $TARGET"
 
 if [ "$NEW" = "$PREVIOUS" ]; then
+	# Same commit: nothing to do, unless asked (--restart as the second argument), or the env
+	# file now asks for a second process that is not running. That is how the second process
+	# is first turned on: add SECOND_PORT, run this again on the commit already deployed.
+	if [ "${2:-}" = "--restart" ] || { [ -n "$SECOND_PORT" ] && ! systemctl is-active --quiet "$SVC-2"; }; then
+		log "Already at $(g log --oneline -1): rebuilding and restarting"
+		if build_and_restart && healthy; then
+			log "Healthy on $(g log --oneline -1)"
+			exit 0
+		fi
+		journalctl -u "$SVC" -n 30 --no-pager || true
+		[ -z "$SECOND_PORT" ] || journalctl -u "$SVC-2" -n 30 --no-pager || true
+		die "restart on the same commit is NOT healthy; check the journal above"
+	fi
 	echo "already at $(g log --oneline -1)"; exit 0
 fi
 

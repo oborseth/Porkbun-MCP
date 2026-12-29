@@ -102,9 +102,13 @@ an outage until someone starts it by hand.
 
 ## Two processes on one box
 
-Set `SECOND_PORT=8788` in `/etc/porkbun-mcp.env`, allow that port from the ALB in
-the security group, run `deploy.sh` (it writes and starts unit `porkbun-mcp-2`),
-then register the instance a second time in the ALB target group on that port.
+Deploy a commit that has this support first, with one process. Then set
+`SECOND_PORT=8788` in `/etc/porkbun-mcp.env`, allow that port from the ALB in the
+security group, and run `deploy.sh` again: on the same commit it sees the second
+process is not running, writes unit `porkbun-mcp-2` and starts it. (`deploy.sh
+origin/main --restart` rebuilds and restarts on the same commit at any time.) Then
+register the instance a second time in the ALB target group on that port. A
+rollback to a commit from before this support removes the second unit.
 Both processes share the build, the settings and the egress address. A deploy
 restarts them one at a time, so it no longer takes the connector down, and one
 process dying leaves the other serving. The limits below are per process.
