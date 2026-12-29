@@ -138,8 +138,11 @@ the request as a whole, not per tool, in `src/http.ts` (see "Limits" there),
 
 On SIGTERM `/health` answers 503 and the process keeps serving for
 `MCP_STOP_GRACE_MS` (0 by default; with two processes set it to the target group's
-health check interval x unhealthy threshold plus a second, so the ALB has stopped
-sending to it). Then it stops accepting, finishes what is in work (up to 25
+health check interval x unhealthy threshold plus 15 seconds, so the ALB has stopped
+sending to it: the ALB's own delay comes on top of the checks). The box runs with
+`MCP_STOP_GRACE_MS=25000` and `ROLL_WAIT_S=20` against a 5 s / 2 / 2 health check;
+a rolling deploy takes about 100 seconds and, measured with a probe at 5 requests a
+second on 2026-12-29, loses none (505 of 505). Then it stops accepting, finishes what is in work (up to 25
 seconds), and exits; the unit's `TimeoutStopSec` of 95 is the backstop.
 `/health` reports `build`, the deployed commit.
 
