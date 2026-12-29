@@ -54,9 +54,9 @@ healthy() {
 }
 
 build_and_restart() {
-	as_svc npm ci --no-audit --no-fund
-	as_svc npm run build
-	as_svc npm prune --omit=dev --no-audit --no-fund
+	as_svc npm ci --no-audit --no-fund || return 1
+	as_svc npm run build || return 1
+	as_svc npm prune --omit=dev --no-audit --no-fund || return 1
 	[ -f "$APP/dist/http.js" ] || return 1
 	# A commit from before the second process existed (a rollback to one) has no --port
 	# argument: its second unit would fight the first for the same port, for ever. Take the
