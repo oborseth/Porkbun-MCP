@@ -24,6 +24,9 @@ ExecStart=/usr/bin/node-22 --max-old-space-size=560 /opt/porkbun-mcp/app/dist/ht
 
 Restart=always
 RestartSec=2
+# The process drains for up to 25 seconds on SIGTERM (src/http.ts DRAIN_MS) and then exits by
+# itself. The default of 90 seconds is how long a restart used to hang before systemd killed it.
+TimeoutStopSec=30
 
 # It is stateless and holds no data, so it gets almost nothing: no writable
 # filesystem, no home directory, no new privileges, no way to see other

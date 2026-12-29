@@ -87,11 +87,20 @@ const before2 = (await stats()).pings;
 let got429 = 0;
 for (let i = 0; i < 80; i++) { r = await post("/mcp", callMsg("list_domains", {}), { "X-API-Key": "pk1_bad_" + String(i).padStart(9, "b"), "X-Secret-API-Key": "sk1_bad_aaaaaaaaa" }); if (r.status === 429) got429++; }
 const pingsFor80 = (await stats()).pings - before2;
-ok("80 different bad keys from one address: checks stop at the per-minute limit", pingsFor80 < 60 && got429 > 20, `${pingsFor80} pings, ${got429} x 429`);
+ok("80 different bad keys from one address: checks stop at 30 a minute", pingsFor80 <= 30 && got429 >= 50, `${pingsFor80} pings, ${got429} x 429`);
+const fresh = { "X-API-Key": "pk1_good_neverseen01", "X-Secret-API-Key": "sk1_good_aaaaaaaa" };
+r = await post("/mcp", callMsg("list_doc_topics", {}), fresh);
+ok("... a credential never seen before has to wait while the address is spent", r.status === 429);
 r = await post("/mcp", callMsg("list_doc_topics", {}), good);
 ok("... while a caller with a good credential is still served", r.status === 200 && !r.json?.result?.isError);
 r = await post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" });
-ok("... and anonymous requests from that address are told to wait", r.status === 429);
+ok("... and requests with no credential from that address are still answered", r.status === 200);
+let anon429 = 0;
+const burst = await Promise.all(new Array(700).fill(0).map(() => post("/mcp", { jsonrpc: "2.0", id: 1, method: "initialize" })));
+anon429 = burst.filter((x) => x.status === 429).length;
+ok("700 requests with no credential in a minute: the last ones are told to wait", anon429 > 50 && anon429 < 150 && burst.filter((x) => x.status === 401).length > 500, `${anon429} x 429`);
+r = await post("/mcp", callMsg("list_doc_topics", {}), good);
+ok("... while a signed-in caller from that address is still served", r.status === 200 && !r.json?.result?.isError);
 
 // ── memory: replay the reported attacks and look at the process
 const oneMb = JSON.stringify(new Array(5).fill(0).map((_, i) => callMsg("request_api_key", { name: "x", scopes: new Array(99000).fill(0) }, i + 1)));

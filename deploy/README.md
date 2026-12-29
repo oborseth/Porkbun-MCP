@@ -114,11 +114,17 @@ the request as a whole, not per tool, in `src/http.ts` (see "Limits" there),
   at most `MCP_MAX_RESULT_CHARS` (1,500,000).
 - `MCP_MAX_INFLIGHT` (48) requests worked on at once, `MCP_MAX_INFLIGHT_PER_CALLER`
   (8) for one connection; above that 429 with Retry-After.
-- `MCP_MAX_UNAUTH_PER_MIN` (60) requests a minute from one address with no
-  credential or a refused one; a refused credential is not re-checked for a minute.
+- `MCP_MAX_UNAUTH_PER_MIN` (600) requests a minute from one address with no
+  credential (cheap: a 401 or the cached tool list), and `MCP_MAX_REFUSED_PER_MIN`
+  (30) credentials a minute from one address that the API was asked about and
+  refused. A refused credential is answered from memory for a minute and does not
+  count again; a credential that worked in the last hour is never held up.
 - `request_api_key` 5 an hour and `retrieve_api_key` 40 an hour per connection.
 - Every request to Porkbun has a time limit and a size limit and is dropped when
   the client goes away; documentation pages are cached for five minutes.
+
+On SIGTERM the process stops accepting, finishes what is in work (up to 25
+seconds), and exits; the unit's `TimeoutStopSec` is 30.
 
 Start-up builds the tool lists and checks that validation errors are bounded on
 the installed SDK version; if that check fails the process exits instead of serving.

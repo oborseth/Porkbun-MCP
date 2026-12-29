@@ -88,8 +88,21 @@ const MAX_INFLIGHT = num("MCP_MAX_INFLIGHT", 48);
 const MAX_INFLIGHT_PER_CALLER = num("MCP_MAX_INFLIGHT_PER_CALLER", 8);
 /** Credential checks (/ping) running at once. */
 const MAX_VALIDATING = 16;
-/** Requests a minute from one address that carry no credential, or one that turns out to be bad. */
-const MAX_UNAUTH_PER_MIN = num("MCP_MAX_UNAUTH_PER_MIN", 60);
+/**
+ * Requests a minute from one address with NO credential. These cost almost nothing (a 401, or the
+ * tool list from memory) and real clients send a lot of them: assistants probe before signing in, and
+ * many users share one address (cloud clients, an office). So the limit is only against a flood.
+ */
+const MAX_UNAUTH_PER_MIN = num("MCP_MAX_UNAUTH_PER_MIN", 600);
+/**
+ * Credentials a minute from one address that the API was ASKED about and refused. Each is a request
+ * to the API, so this is the one that matters. Repeats of a refused credential are answered from
+ * memory and do not count, so one client looping on an expired token never spends it. When it is
+ * spent, only credentials this server has not seen work in the last hour have to wait: signed-in
+ * users behind the same address carry on.
+ */
+const MAX_REFUSED_PER_MIN = num("MCP_MAX_REFUSED_PER_MIN", 30);
+const GOOD_RECENTLY_MS = 3_600_000;
 /** How long a credential that failed validation is refused without asking again. */
 const BAD_CREDENTIAL_MS = 60_000;
 /**
@@ -501,6 +514,14 @@ class Counters {
   }
 }
 const unauthPerMinute = new Counters(60_000);
+const refusedPerMinute = new Counters(60_000);
+// Credentials (by hash) that passed validation in the last hour. Bounded.
+const goodRecently = new Map<string, number>();
+function sawGood(id: string) {
+  if (goodRecently.size >= 50_000) goodRecently.clear();
+  goodRecently.set(id, Date.now() + GOOD_RECENTLY_MS);
+}
+const wasGoodRecently = (id: string) => (goodRecently.get(id) ?? 0) > Date.now();
 const keyToolPerHour = new Counters(3_600_000);
 
 // Requests being worked on, in total and per caller.
@@ -674,13 +695,19 @@ const server = http.createServer(async (req, res) => {
     }
     ev.auth = keys ? "api_key" : "oauth";
 
-    // An address that has already sent its share of requests with no credential or a bad one
-    // does not get new credentials checked for it: each check is a request to the API.
     const credId = credentialId(keys ? keys.apiKey + "\n" + keys.secretApiKey : token!);
+    // Refused a moment ago: the same answer, from memory, and it does not count against the address.
+    if (knownBad(credId)) {
+      ev.reason = keys ? "invalid_api_key" : "invalid_token";
+      return unauthorized(res, true, profile);
+    }
+    // An address that has just had its share of credentials refused does not get NEW ones checked
+    // for a minute: each check is a request to the API. A credential that has worked here in the
+    // last hour is not held up by that.
     const cachedGood = keys ? keyCache.get(credId) : tokenCache.get(token!);
-    if (!(cachedGood && cachedGood.until > Date.now()) && unauthPerMinute.spent(address, MAX_UNAUTH_PER_MIN)) {
-      ev.reason = "rate_limited_unauthenticated";
-      return tooMany(res, "Too many requests with credentials that were refused from this address. Try again in a minute.", 30);
+    if (!(cachedGood && cachedGood.until > Date.now()) && !wasGoodRecently(credId) && refusedPerMinute.spent(address, MAX_REFUSED_PER_MIN)) {
+      ev.reason = "rate_limited_refused_credentials";
+      return tooMany(res, "Too many credentials from this address were refused in the last minute. Try again in a minute.", 30);
     }
 
     let valid: boolean;
@@ -693,10 +720,11 @@ const server = http.createServer(async (req, res) => {
       return send(res, 503, { error: "temporarily_unavailable" }, { "Retry-After": "5" });
     }
     if (!valid) {
-      unauthPerMinute.take(address, MAX_UNAUTH_PER_MIN);
+      refusedPerMinute.take(address, MAX_REFUSED_PER_MIN);
       ev.reason = keys ? "invalid_api_key" : "invalid_token";
       return unauthorized(res, true, profile);
     }
+    sawGood(credId);
 
     // Stateless: no standalone SSE stream to open (GET) and no session to end
     // (DELETE). Clients handle a 405 here as "not supported".
@@ -848,6 +876,32 @@ buildToolLists().then(() => {
   process.exit(1);
 });
 
+// Stopping: finish what is in work, then leave, within a time limit. server.close() alone waits for
+// every keep-alive connection from the load balancer to end, and those do not end by themselves: a
+// restart sat for 90 seconds, answering no health check and a third of the traffic, until systemd
+// killed it (2026-12-28). So: stop accepting, tell clients on each remaining response that the
+// connection is closing, drop the connections that are idle, and exit when nothing is in work or
+// after DRAIN_MS, whichever comes first (the unit's TimeoutStopSec is just above that).
+const DRAIN_MS = 25_000;
+let stopping = false;
+server.on("request", (_req, res) => {
+  if (stopping) res.setHeader("Connection", "close");
+});
 for (const sig of ["SIGTERM", "SIGINT"] as const) {
-  process.on(sig, () => server.close(() => process.exit(0)));
+  process.on(sig, () => {
+    if (stopping) return;
+    stopping = true;
+    console.log(`${new Date().toISOString()} ${sig}: stopping, ${inflight} in work`);
+    server.close(() => process.exit(0));
+    server.closeIdleConnections();
+    const started = Date.now();
+    const tick = setInterval(() => {
+      server.closeIdleConnections();
+      if (inflight <= 0 || Date.now() - started > DRAIN_MS) {
+        clearInterval(tick);
+        server.closeAllConnections();
+        process.exit(0);
+      }
+    }, 250);
+  });
 }
