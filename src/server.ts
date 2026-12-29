@@ -1,4 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
+import { z } from "zod";
 import type { PorkbunConfig } from "./api.js";
 import { tools } from "./tools.js";
 
@@ -49,6 +51,61 @@ export interface BuildOptions {
   transformResult?: (name: string, result: unknown) => unknown;
   /** Tool parameters to leave out of every tool's input schema (a restricted path's limits). */
   omitParams?: string[];
+  /**
+   * Largest text a single tool result may carry, in characters (the hosted connector sets
+   * it). A longer result is replaced by a short error that says to ask for less.
+   */
+  maxResultChars?: number;
+}
+
+/** How many validation problems a refused tool call lists, and how long that text may be. */
+export const MAX_ISSUES = 10;
+export const MAX_ISSUE_TEXT = 2000;
+
+/**
+ * A refused tool call lists its first few problems, not all of them.
+ *
+ * The SDK's own message is zod's pretty-printed JSON of EVERY issue, and zod
+ * reports one issue per bad list item: a list of 100,000 wrong values in a
+ * 200 KB request became 36 MB of error text, and a batch of those ran the
+ * hosted connector out of memory (bug bounty HS 3556890295). A `.max()` on the
+ * list does not help, because zod still checks every item. So the text is built
+ * here, from the first MAX_ISSUES issues, and never from `error.message`.
+ */
+export function describeIssues(toolName: string, issues: readonly { path: PropertyKey[]; message: string }[]): string {
+  const shown = issues.slice(0, MAX_ISSUES).map((i) => {
+    const where = i.path.map((p) => String(p).slice(0, 60)).join(".").slice(0, 120);
+    return `${where || "(arguments)"}: ${String(i.message).slice(0, 200)}`;
+  });
+  const more = issues.length > MAX_ISSUES ? ` (and ${issues.length - MAX_ISSUES} more)` : "";
+  return `Input validation error: Invalid arguments for tool ${toolName.slice(0, 64)}: ${shown.join("; ")}${more}`.slice(0, MAX_ISSUE_TEXT);
+}
+
+/**
+ * Replaces the SDK's input validation on this server with one whose error text
+ * is bounded (describeIssues). `validateToolInput` is the method the SDK's
+ * tools/call handler calls (server/mcp.js); it is not part of the SDK's public
+ * API, so http.ts checks at start-up that the override is in effect and refuses
+ * to start if an SDK update has moved it (see assertBoundedValidation).
+ */
+function boundValidation(server: McpServer): void {
+  const shapes = new WeakMap<object, z.ZodType>();
+  (server as unknown as { validateToolInput: unknown }).validateToolInput = async (
+    tool: { inputSchema?: unknown },
+    args: unknown,
+    toolName: string
+  ) => {
+    const schema = tool.inputSchema as z.ZodType | Record<string, z.ZodType> | undefined;
+    if (!schema) return undefined;
+    let zodSchema = shapes.get(schema as object);
+    if (!zodSchema) {
+      zodSchema = typeof (schema as z.ZodType).safeParseAsync === "function" ? (schema as z.ZodType) : z.object(schema as Record<string, z.ZodType>);
+      shapes.set(schema as object, zodSchema);
+    }
+    const parsed = await zodSchema.safeParseAsync(args ?? {});
+    if (!parsed.success) throw new McpError(ErrorCode.InvalidParams, describeIssues(String(toolName), parsed.error.issues));
+    return parsed.data;
+  };
 }
 
 /**
@@ -85,15 +142,22 @@ export function buildServer(getConfig: () => PorkbunConfig, opts: BuildOptions =
         try {
           const raw = await tool.handler(getConfig(), args as Record<string, unknown>);
           const result = opts.transformResult ? opts.transformResult(tool.name, raw) : raw;
-          if (tool.toContent) return { content: tool.toContent(result) };
-          return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+          const content = tool.toContent ? tool.toContent(result) : [{ type: "text" as const, text: JSON.stringify(result, null, 2) }];
+          if (opts.maxResultChars) {
+            let size = 0;
+            for (const c of content as { text?: string; data?: string }[]) size += (c.text?.length ?? 0) + (c.data?.length ?? 0);
+            if (size > opts.maxResultChars)
+              return { isError: true, content: [{ type: "text", text: `The result of ${tool.name} is too large to return here (${size} characters; the limit is ${opts.maxResultChars}). Ask for less: a filter, a smaller page, fewer items, or one file at a time.` }] };
+          }
+          return { content };
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
-          return { isError: true, content: [{ type: "text", text: message }] };
+          return { isError: true, content: [{ type: "text", text: message.slice(0, 8000) }] };
         }
       }
     );
   }
 
+  boundValidation(server);
   return server;
 }

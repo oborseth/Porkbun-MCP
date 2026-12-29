@@ -96,8 +96,32 @@ requests (`no_token`, `invalid_token`, `invalid_api_key`, `bad_json`, `too_large
 transport's error message). Never tokens, keys, tool arguments or results.
 
 The unit is sandboxed (read-only filesystem, no home, no new privileges, 768 MB
-memory cap) and restarts on failure, giving up after 10 crashes in a minute so
-the ALB health check can take the instance out.
+memory cap, Node heap capped at 560 MB) and always restarts on failure: it never
+gives up, because there is one instance and a unit left in the failed state is
+an outage until someone starts it by hand.
+
+## Limits (one process serves everyone)
+
+Everything a caller can make this process build, hold or wait for is bounded on
+the request as a whole, not per tool, in `src/http.ts` (see "Limits" there),
+`src/server.ts` and `src/api.ts`:
+
+- One `tools/call` or `tools/list` per POST, at most 5 messages; without
+  credentials only a single `tools/list`, answered from a list built at start-up.
+- Body: 1 MiB (8 KB without credentials), and at most 10,000 values, 1,000 items
+  in a list, 1,000 keys in an object, 32 levels deep.
+- A refused call lists its first 10 problems (2,000 characters); a tool result is
+  at most `MCP_MAX_RESULT_CHARS` (1,500,000).
+- `MCP_MAX_INFLIGHT` (48) requests worked on at once, `MCP_MAX_INFLIGHT_PER_CALLER`
+  (8) for one connection; above that 429 with Retry-After.
+- `MCP_MAX_UNAUTH_PER_MIN` (60) requests a minute from one address with no
+  credential or a refused one; a refused credential is not re-checked for a minute.
+- `request_api_key` 5 an hour and `retrieve_api_key` 40 an hour per connection.
+- Every request to Porkbun has a time limit and a size limit and is dropped when
+  the client goes away; documentation pages are cached for five minutes.
+
+Start-up builds the tool lists and checks that validation errors are bounded on
+the installed SDK version; if that check fails the process exits instead of serving.
 
 ## Checks from outside
 

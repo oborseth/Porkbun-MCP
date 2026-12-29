@@ -23,7 +23,88 @@ export interface PorkbunConfig {
    * customer's.
    */
   viaConnector?: boolean;
+  /**
+   * Hosted connector: aborted when the client that asked goes away, so upstream
+   * calls made for it stop instead of running on with nobody waiting.
+   */
+  signal?: AbortSignal;
+  /**
+   * Hosted connector: an anonymous id for whoever is calling (the connection id
+   * from /ping, or a hash of the credential). Sent only on the keyless public
+   * endpoints, as `X-Porkbun-Connector-Caller`, so the API can count its per-IP
+   * limits per caller there: every hosted user shares the connector's address.
+   */
+  callerId?: string;
 }
+
+// ── Bounded upstream requests ────────────────────────────────────────────────
+//
+// Every request this server makes goes through boundedFetch: it gives up after a
+// time limit, stops reading after a size limit, and stops when the caller's
+// signal aborts. Before 2026-12-29 only the hosted /ping check had a timeout and
+// nothing had a size limit, so the hosted connector (one Node process) held as
+// much as an upstream cared to send, for as long as it cared to take, once per
+// call in flight (bug bounty HS 3556961879).
+export interface FetchLimits {
+  timeoutMs: number;
+  maxBytes: number;
+  signal?: AbortSignal;
+}
+
+export const LIMITS = {
+  docs: { timeoutMs: 15_000, maxBytes: 4 * 1024 * 1024 },
+  publicApi: { timeoutMs: 30_000, maxBytes: 4 * 1024 * 1024 },
+  // Purchases and transfers answer slowly; invoices and file listings are the big ones.
+  api: { timeoutMs: 120_000, maxBytes: 16 * 1024 * 1024 },
+} as const;
+
+export async function boundedFetch(url: string, init: RequestInit, limits: FetchLimits): Promise<{ res: Response; text: string }> {
+  const timeout = AbortSignal.timeout(limits.timeoutMs);
+  const signal = limits.signal ? AbortSignal.any([timeout, limits.signal]) : timeout;
+  let res: Response;
+  try {
+    res = await fetch(url, { ...init, signal });
+  } catch (err) {
+    if (timeout.aborted) throw new Error(`Porkbun did not answer within ${Math.round(limits.timeoutMs / 1000)} seconds. Nothing is known about the result: check before retrying a change.`);
+    if (limits.signal?.aborted) throw new Error("The request was cancelled.");
+    throw err;
+  }
+  const declared = Number(res.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > limits.maxBytes) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`The response was too large to return (${declared} bytes; the limit is ${limits.maxBytes}). Ask for less: a filter, a smaller page or fewer items.`);
+  }
+  if (!res.body) return { res, text: "" };
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limits.maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`The response was too large to return (over ${limits.maxBytes} bytes). Ask for less: a filter, a smaller page or fewer items.`);
+      }
+      chunks.push(value);
+    }
+  } catch (err) {
+    if (timeout.aborted) throw new Error(`Porkbun did not finish answering within ${Math.round(limits.timeoutMs / 1000)} seconds. Nothing is known about the result: check before retrying a change.`);
+    if (limits.signal?.aborted) throw new Error("The request was cancelled.");
+    throw err;
+  }
+  return { res, text: Buffer.concat(chunks).toString("utf8") };
+}
+
+// Documentation pages change with a deploy, not by the minute, and the full
+// reference is over half a megabyte: one copy is kept for a few minutes and
+// shared, and callers asking for the same page at the same moment share one
+// download.
+const DOC_CACHE_MS = 5 * 60_000;
+const DOC_CACHE_MAX = 64;
+const docCache = new Map<string, { until: number; text: string }>();
+const docInFlight = new Map<string, Promise<string>>();
 
 export function loadConfig(): PorkbunConfig {
   const apiKey = process.env.PORKBUN_API_KEY?.trim() ?? "";
@@ -47,15 +128,29 @@ export function loadConfig(): PorkbunConfig {
  */
 export async function fetchDoc(config: PorkbunConfig, path: string): Promise<string> {
   const url = `${config.docsBaseUrl}${path.startsWith("/") ? path : `/${path}`}`;
-  const res = await fetch(url, {
-    method: "GET",
-    headers: { "User-Agent": config.userAgent, Accept: "text/markdown, text/plain, */*" },
-  });
-  const text = await res.text();
-  if (!res.ok) {
-    throw new Error(`Porkbun docs request failed (HTTP ${res.status}) for ${url}`);
+  const hit = docCache.get(url);
+  if (hit && hit.until > Date.now()) return hit.text;
+  const running = docInFlight.get(url);
+  if (running) return running;
+  // Not tied to one caller's signal: the download is shared.
+  const job = (async () => {
+    const { res, text } = await boundedFetch(url, {
+      method: "GET",
+      headers: { "User-Agent": config.userAgent, Accept: "text/markdown, text/plain, */*" },
+    }, LIMITS.docs);
+    if (!res.ok) {
+      throw new Error(`Porkbun docs request failed (HTTP ${res.status}) for ${url}`);
+    }
+    if (docCache.size >= DOC_CACHE_MAX) docCache.clear();
+    docCache.set(url, { until: Date.now() + DOC_CACHE_MS, text });
+    return text;
+  })();
+  docInFlight.set(url, job);
+  try {
+    return await job;
+  } finally {
+    docInFlight.delete(url);
   }
-  return text;
 }
 
 /**
@@ -64,12 +159,9 @@ export async function fetchDoc(config: PorkbunConfig, path: string): Promise<str
  */
 export async function callPublic<T = unknown>(config: PorkbunConfig, path: string, body: Record<string, unknown> = {}): Promise<T> {
   const url = `${config.baseUrl}${path.startsWith("/") ? path : `/${path}`}`;
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "User-Agent": config.userAgent, Accept: "application/json", "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const text = await res.text();
+  const headers: Record<string, string> = { "User-Agent": config.userAgent, Accept: "application/json", "Content-Type": "application/json" };
+  if (config.callerId) headers["X-Porkbun-Connector-Caller"] = config.callerId;
+  const { res, text } = await boundedFetch(url, { method: "POST", headers, body: JSON.stringify(body) }, { ...LIMITS.publicApi, signal: config.signal });
   try {
     return (text ? JSON.parse(text) : {}) as T;
   } catch {
@@ -179,8 +271,7 @@ export async function callWithPayment<T = unknown>(
   if (config.viaConnector) headers["X-Porkbun-Connector"] = "1";
   Object.assign(headers, opts.headers ?? {});
 
-  const res = await fetch(url, { method, headers, body });
-  const text = await res.text();
+  const { res, text } = await boundedFetch(url, { method, headers, body }, { ...LIMITS.api, signal: config.signal });
 
   let parsed: unknown;
   try {

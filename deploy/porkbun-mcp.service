@@ -3,11 +3,13 @@ Description=Porkbun hosted MCP connector (mcp.porkbun.com)
 Documentation=https://porkbun.com/mcp
 After=network-online.target
 Wants=network-online.target
-# A crash loop should not spin forever: after 10 failures in a minute systemd
-# stops restarting and the ALB health check takes the instance out. These are
-# [Unit] options — in [Service] systemd ignores them with only a warning.
-StartLimitIntervalSec=60
-StartLimitBurst=10
+# Never stop restarting. Up to 2026-12-29 this gave up after 10 failures in a
+# minute "so the ALB health check can take the instance out", but there is one
+# instance: ten crashing requests in a minute left the connector down for every
+# user until someone started it by hand (bug bounty HS 3556890295). A process
+# that keeps failing still fails its health check between restarts.
+# These are [Unit] options: in [Service] systemd ignores them with only a warning.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -15,7 +17,10 @@ User=porkbun-mcp
 Group=porkbun-mcp
 WorkingDirectory=/opt/porkbun-mcp/app
 EnvironmentFile=/etc/porkbun-mcp.env
-ExecStart=/usr/bin/node-22 /opt/porkbun-mcp/app/dist/http.js
+# The heap limit is set below MemoryMax on purpose: Node then fails one
+# allocation with an error it can report, instead of the kernel killing the
+# whole process without a word when the cgroup limit is reached.
+ExecStart=/usr/bin/node-22 --max-old-space-size=560 /opt/porkbun-mcp/app/dist/http.js
 
 Restart=always
 RestartSec=2

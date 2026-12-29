@@ -24,8 +24,10 @@ import dns from "node:dns";
 import http from "node:http";
 import net from "node:net";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { loadConfig, type PorkbunConfig } from "./api.js";
-import { buildServer, SERVER_VERSION } from "./server.js";
+import { buildServer, SERVER_VERSION, MAX_ISSUE_TEXT, type BuildOptions } from "./server.js";
 import { PROFILES, describeFor, redact, type Profile } from "./profiles.js";
 
 // Reach the API over IPv4 only. Every connector call leaves from this instance,
@@ -49,8 +51,55 @@ const PRM_BASE = `${PUBLIC_URL}/.well-known/oauth-protected-resource`;
 const prmUrlFor = (p: Profile) => (p.path === "/mcp" ? PRM_BASE : `${PRM_BASE}${p.path}`);
 const SCOPES = ["api", "offline_access"];
 const MAX_BODY = 1024 * 1024;
-const MAX_BATCH = 20;
 const TOKEN_CACHE_MS = 30_000;
+
+// ── Limits ───────────────────────────────────────────────────────────────────
+//
+// This is ONE Node process serving every ChatGPT and Claude user, so anything one
+// caller can make it build, hold or wait for is taken from everyone else. Up to
+// 2026-12-29 the limits were added one input at a time (a body size, a batch
+// size, the length of two arguments) and each was followed by a report of the
+// next input. The limits below are on the request as a whole instead, so they
+// hold for every tool and argument, present and future:
+//
+//   - a request carries ONE call (ONE_CALL below);
+//   - its body is small in SHAPE as well as in bytes (shapeProblem);
+//   - what a refused or answered call can send back is bounded (server.ts);
+//   - a caller, and all callers together, can only have so many requests open;
+//   - everything asked of Porkbun on a caller's behalf has a time limit, a size
+//     limit, and stops when the caller goes away (api.ts boundedFetch).
+const num = (name: string, dflt: number) => {
+  const v = Number(process.env[name]);
+  return Number.isFinite(v) && v > 0 ? v : dflt;
+};
+/** Messages in one POST. The MCP spec dropped batching in 2025-06-18; older clients may still send a few. */
+const MAX_BATCH = 5;
+/** Without credentials the only thing answered is tools/list: a body that small is all it needs. */
+const MAX_ANON_BODY = 8 * 1024;
+/** Body shape: values in total, items in any one list, keys in any one object, nesting. */
+const MAX_NODES = 10_000;
+const MAX_ARRAY = 1_000;
+const MAX_KEYS = 1_000;
+const MAX_DEPTH = 32;
+/** Characters of text one tool result may carry. The full API reference is about 0.6 MB. */
+const MAX_RESULT_CHARS = num("MCP_MAX_RESULT_CHARS", 1_500_000);
+/** Requests being worked on at once: all callers, and one caller. Above that: 429. */
+const MAX_INFLIGHT = num("MCP_MAX_INFLIGHT", 48);
+const MAX_INFLIGHT_PER_CALLER = num("MCP_MAX_INFLIGHT_PER_CALLER", 8);
+/** Credential checks (/ping) running at once. */
+const MAX_VALIDATING = 16;
+/** Requests a minute from one address that carry no credential, or one that turns out to be bad. */
+const MAX_UNAUTH_PER_MIN = num("MCP_MAX_UNAUTH_PER_MIN", 60);
+/** How long a credential that failed validation is refused without asking again. */
+const BAD_CREDENTIAL_MS = 60_000;
+/**
+ * request_api_key and retrieve_api_key call endpoints the API limits per address,
+ * and every hosted user shares this server's address: per hour, per caller, here
+ * (the API also counts them per caller from the X-Porkbun-Connector-Caller header).
+ */
+const KEY_TOOL_LIMITS: Record<string, number> = { request_api_key: 5, retrieve_api_key: 40 };
+/** A socket with nothing sent or received for this long is closed. Longest tool calls are about two minutes. */
+const SOCKET_IDLE_MS = 150_000;
 // OpenAI's app-directory domain verification: the portal issues a token that
 // must be served, alone and verbatim, at /.well-known/openai-apps-challenge on
 // the MCP host. Kept in the env file so a new token is a config change plus a
@@ -78,7 +127,11 @@ const tokenCache = new Map<string, { until: number; conn: string | null }>();
 async function tokenIsValid(token: string): Promise<{ ok: boolean; conn: string | null }> {
   const cached = tokenCache.get(token);
   if (cached && cached.until > Date.now()) return { ok: true, conn: cached.conn };
+  const id = credentialId(token);
+  if (knownBad(id)) return { ok: false, conn: null };
+  if (validating >= MAX_VALIDATING) throw new Error("busy");
 
+  validating++;
   try {
     // /ping authenticates the bearer the same way every endpoint does, so a
     // token that passes here is one the tools will accept.
@@ -101,6 +154,8 @@ async function tokenIsValid(token: string): Promise<{ ok: boolean; conn: string 
       if (tokenCache.size > 50_000) tokenCache.clear();
     } else {
       tokenCache.delete(token);
+      // Only a clear "no" is remembered. A 5xx or a throttled answer says nothing about the token.
+      if (res.status === 401 || res.status === 403 || data.credentialsValid === false) rememberBad(id);
     }
 
     return { ok, conn };
@@ -109,7 +164,29 @@ async function tokenIsValid(token: string): Promise<{ ok: boolean; conn: string 
     // would make it throw the token away and re-prompt the user). A 503 lets it
     // retry with the same token.
     throw new Error("upstream");
+  } finally {
+    validating--;
   }
+}
+
+// A credential the API just refused is refused here for a minute without asking
+// again. Before, every request with a well-formed but made-up token or key pair
+// cost one /ping from this server's address, which the API exempts from its
+// per-address limits: free requests to the API for anyone, with no credential.
+// Keyed by hash, so no secret is a map key; bounded.
+const badCredentials = new Map<string, number>();
+let validating = 0;
+const credentialId = (secret: string) => createHash("sha256").update(secret).digest("hex");
+function knownBad(id: string): boolean {
+  const until = badCredentials.get(id);
+  if (!until) return false;
+  if (until > Date.now()) return true;
+  badCredentials.delete(id);
+  return false;
+}
+function rememberBad(id: string) {
+  if (badCredentials.size >= 20_000) badCredentials.clear();
+  badCredentials.set(id, Date.now() + BAD_CREDENTIAL_MS);
 }
 
 // ── API key pairs ────────────────────────────────────────────────────────────
@@ -138,9 +215,12 @@ function keyPairFrom(req: http.IncomingMessage, bearer: string | null): KeyPair 
 }
 
 async function keyPairIsValid(k: KeyPair): Promise<{ ok: boolean; conn: string | null }> {
-  const id = createHash("sha256").update(k.apiKey + "\n" + k.secretApiKey).digest("hex");
+  const id = credentialId(k.apiKey + "\n" + k.secretApiKey);
   const cached = keyCache.get(id);
   if (cached && cached.until > Date.now()) return { ok: true, conn: cached.conn };
+  if (knownBad(id)) return { ok: false, conn: null };
+  if (validating >= MAX_VALIDATING) throw new Error("busy");
+  validating++;
   try {
     const res = await fetch(`${baseConfig.baseUrl}/ping`, {
       method: "POST",
@@ -162,10 +242,13 @@ async function keyPairIsValid(k: KeyPair): Promise<{ ok: boolean; conn: string |
       if (keyCache.size > 50_000) keyCache.clear();
     } else {
       keyCache.delete(id);
+      if (res.status === 401 || res.status === 403 || data.credentialsValid === false) rememberBad(id);
     }
     return { ok, conn };
   } catch {
     throw new Error("upstream");
+  } finally {
+    validating--;
   }
 }
 
@@ -179,6 +262,12 @@ function send(res: http.ServerResponse, status: number, body: unknown, headers: 
     ...headers,
   });
   res.end(payload);
+}
+
+function sendToolList(res: http.ServerResponse, profile: Profile, id: string | number, wrap: boolean) {
+  const one = `{"jsonrpc":"2.0","id":${JSON.stringify(id)},"result":${toolListJson.get(profile.path)}}`;
+  res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+  res.end(wrap ? `[${one}]` : one);
 }
 
 function unauthorized(res: http.ServerResponse, invalidToken: boolean, profile: Profile) {
@@ -208,13 +297,20 @@ function bearerFrom(req: http.IncomingMessage): string | null {
   return m ? m[1] : null;
 }
 
-function readJson(req: http.IncomingMessage): Promise<unknown> {
+function readJson(req: http.IncomingMessage, max = MAX_BODY): Promise<unknown> {
   return new Promise((resolve, reject) => {
+    // A body that says up front it is too long is refused before any of it is read.
+    const declared = Number(req.headers["content-length"] ?? "");
+    if (Number.isFinite(declared) && declared > max) {
+      reject(new Error("too_large"));
+      req.resume();
+      return;
+    }
     let size = 0;
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => {
       size += c.length;
-      if (size > MAX_BODY) {
+      if (size > max) {
         reject(new Error("too_large"));
         req.destroy();
         return;
@@ -336,6 +432,143 @@ function describeResponse(raw: string, ev: UsageEvent, keepMessages: boolean) {
   }
 }
 
+// ── Request guards ───────────────────────────────────────────────────────────
+
+/**
+ * Is the parsed body small in shape? Returns what is wrong, or null.
+ *
+ * Bytes alone do not bound the work a body causes: a megabyte holds half a
+ * million list items, each of which is validated on its own (zod checks every
+ * item even past a `.max()`) and can each produce an error. So before anything
+ * else looks at the body, its values are counted. One loop with its own stack:
+ * JSON.parse accepts nesting far deeper than a recursive walk could follow.
+ */
+function shapeProblem(body: unknown): string | null {
+  const stack: { v: unknown; d: number }[] = [{ v: body, d: 0 }];
+  let nodes = 0;
+  while (stack.length) {
+    const { v, d } = stack.pop()!;
+    if (++nodes > MAX_NODES) return `more than ${MAX_NODES} values`;
+    if (v === null || typeof v !== "object") continue;
+    if (d >= MAX_DEPTH) return `nested more than ${MAX_DEPTH} levels`;
+    if (Array.isArray(v)) {
+      if (v.length > MAX_ARRAY) return `a list of more than ${MAX_ARRAY} items`;
+      for (let i = 0; i < v.length; i++) stack.push({ v: v[i], d: d + 1 });
+    } else {
+      let keys = 0;
+      for (const k in v as Record<string, unknown>) {
+        if (++keys > MAX_KEYS) return `an object with more than ${MAX_KEYS} keys`;
+        if (k.length > 256) return "a key longer than 256 characters";
+        stack.push({ v: (v as Record<string, unknown>)[k], d: d + 1 });
+      }
+    }
+  }
+  return null;
+}
+
+type RpcMessage = { jsonrpc?: unknown; id?: unknown; method?: unknown; params?: { name?: unknown } };
+const isCall = (m: unknown) => !!m && typeof m === "object" && ((m as RpcMessage).method === "tools/call" || (m as RpcMessage).method === "tools/list");
+const validId = (id: unknown): id is string | number => (typeof id === "string" && id.length <= 200) || (typeof id === "number" && Number.isFinite(id));
+
+// The address that reached the load balancer: the ALB appends it as the LAST
+// X-Forwarded-For entry (earlier entries are the client's to make up). Without
+// a load balancer in front, the socket's own address.
+function clientAddress(req: http.IncomingMessage): string {
+  const xff = req.headers["x-forwarded-for"];
+  const last = (Array.isArray(xff) ? xff[xff.length - 1] : xff ?? "").split(",").pop()?.trim() ?? "";
+  return (last || req.socket.remoteAddress || "unknown").slice(0, 64);
+}
+
+// Fixed-window counters, bounded. `take` returns false once the window is spent.
+class Counters {
+  private m = new Map<string, { n: number; until: number }>();
+  constructor(private windowMs: number, private maxEntries = 50_000) {}
+  take(key: string, limit: number): boolean {
+    const now = Date.now();
+    let e = this.m.get(key);
+    if (!e || e.until <= now) {
+      if (this.m.size >= this.maxEntries) this.m.clear();
+      e = { n: 0, until: now + this.windowMs };
+      this.m.set(key, e);
+    }
+    if (e.n >= limit) return false;
+    e.n++;
+    return true;
+  }
+  spent(key: string, limit: number): boolean {
+    const e = this.m.get(key);
+    return !!e && e.until > Date.now() && e.n >= limit;
+  }
+}
+const unauthPerMinute = new Counters(60_000);
+const keyToolPerHour = new Counters(3_600_000);
+
+// Requests being worked on, in total and per caller.
+let inflight = 0;
+const inflightBy = new Map<string, number>();
+
+const tooMany = (res: http.ServerResponse, why: string, retryAfter = 2) =>
+  send(res, 429, { error: "too_many_requests", error_description: why }, { "Retry-After": String(retryAfter) });
+
+// A tool result that is an error the assistant can read, as the SDK would send it.
+const rpcToolError = (id: string | number, text: string, wrap: boolean) => {
+  const msg = { jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text }] } };
+  return wrap ? [msg] : msg;
+};
+
+// ── What each path offers, built once ────────────────────────────────────────
+
+const describeMemo = new Map<string, Map<string, string>>();
+function buildOptionsFor(profile: Profile): BuildOptions {
+  let memo = describeMemo.get(profile.path);
+  if (!memo) describeMemo.set(profile.path, (memo = new Map()));
+  return {
+    exclude: profile.exclude,
+    omitParams: profile.omitParams,
+    hosted: true,
+    // Each description is worked out once per path, not on every request: describeFor
+    // builds a regular expression per excluded tool per description.
+    describe: (name, description) => {
+      let d = memo!.get(name);
+      if (d === undefined) memo!.set(name, (d = describeFor(profile, name, description)));
+      return d;
+    },
+    instructions: profile.instructions,
+    transformResult: profile.redactKeys?.length
+      ? (_name, result) => redact(result, profile.redactKeys!, "[hidden on this connection; see API settings at porkbun.com/account/api]")
+      : undefined,
+    maxResultChars: MAX_RESULT_CHARS,
+  };
+}
+
+// tools/list is the same for everyone on a path, about 0.3 MB, and was rebuilt
+// from 165 schemas on every request, with or without credentials. It is built
+// once at start-up, through the SDK itself so it is exactly what a client would
+// have been sent, and answered from memory.
+const toolListJson = new Map<string, string>();
+async function buildToolLists() {
+  for (const profile of PROFILES) {
+    const mcp = buildServer(() => ({ ...baseConfig, apiKey: "", secretApiKey: "" }), buildOptionsFor(profile));
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "porkbun-mcp-startup", version: SERVER_VERSION });
+    await Promise.all([mcp.connect(a), client.connect(b)]);
+    const list = await client.listTools();
+    if (!Array.isArray(list.tools) || !list.tools.length || list.nextCursor) throw new Error(`tools/list for ${profile.path} did not come back whole`);
+    toolListJson.set(profile.path, JSON.stringify({ tools: list.tools }));
+
+    // The bound on validation errors hangs on a method of the SDK that is not public API
+    // (server.ts boundValidation). Prove it holds, on this SDK version, before serving.
+    if (profile === PROFILES[0]) {
+      const probe = list.tools.find((t) => t.name === "check_domains") ?? list.tools[0];
+      const r = (await client.callTool({ name: probe.name, arguments: { domains: new Array(MAX_ARRAY).fill(0), junk: 1 } })) as { isError?: boolean; content?: { text?: string }[] };
+      const text = r.content?.[0]?.text ?? "";
+      if (!r.isError || text.length > MAX_ISSUE_TEXT + 200) throw new Error(`validation errors are not bounded on this SDK version (${text.length} characters from ${probe.name})`);
+    }
+    await client.close().catch(() => {});
+    await mcp.close().catch(() => {});
+  }
+}
+
 // ── Server ───────────────────────────────────────────────────────────────────
 
 const server = http.createServer(async (req, res) => {
@@ -400,6 +633,7 @@ const server = http.createServer(async (req, res) => {
 
     const token = bearerFrom(req);
     const keys = token && token.startsWith("pbo_at_") ? null : keyPairFrom(req, token);
+    const address = clientAddress(req);
 
     // Catalogue discovery without credentials. A directory reviewer or a tool
     // generator reads names, schemas and annotations before anyone signs in,
@@ -407,43 +641,59 @@ const server = http.createServer(async (req, res) => {
     // porkbun.com/llms all carry it). Deliberately narrow: ONLY tools/list, and
     // only when that is the entire request. Everything else -- initialize
     // included -- still answers 401 with WWW-Authenticate, so real clients
-    // start the OAuth flow exactly as before. No tool can run on this path: the
-    // config it would need has no credentials.
+    // start the OAuth flow exactly as before. No tool can run on this path: it
+    // is answered from the list built at start-up, and no server is built.
     let body: unknown;
-    let anonymousList = false;
-    if (!token && !keys && req.method === "POST") {
-      try {
-        body = await readJson(req);
-      } catch (e) {
-        ev.reason = (e as Error).message;
-        return send(res, (e as Error).message === "too_large" ? 413 : 400, { error: (e as Error).message });
+    if (!token && !keys) {
+      if (!unauthPerMinute.take(address, MAX_UNAUTH_PER_MIN)) {
+        ev.reason = "rate_limited_unauthenticated";
+        return tooMany(res, "Too many requests without credentials from this address. Try again in a minute.", 30);
       }
-      const msgs = Array.isArray(body) ? body : body ? [body] : [];
-      // Exactly one message: each tools/list answer is the whole catalogue (~0.3 MB), so a batch
-      // of them let one small anonymous request make the connector build hundreds of MB while
-      // every other user waited (500 in a batch: 140 MB, 9 s). Real clients never batch this.
-      anonymousList =
-        msgs.length === 1 &&
-        msgs.every((m) => !!m && typeof m === "object" && (m as { method?: unknown }).method === "tools/list");
-    }
-
-    if (!token && !keys && !anonymousList) {
+      if (req.method === "POST") {
+        try {
+          body = await readJson(req, MAX_ANON_BODY);
+        } catch (e) {
+          // Too long to be a tools/list: the answer a client needs is still the 401.
+          ev.reason = (e as Error).message === "too_large" ? "no_token" : (e as Error).message;
+          if ((e as Error).message === "too_large") return unauthorized(res, false, profile);
+          return send(res, 400, { error: (e as Error).message });
+        }
+        const only = Array.isArray(body) ? (body.length === 1 ? body[0] : null) : body;
+        if (only && typeof only === "object" && (only as RpcMessage).method === "tools/list" && validId((only as RpcMessage).id)) {
+          ev.auth = "anonymous_list";
+          ev.methods.push("tools/list");
+          return sendToolList(res, profile, (only as RpcMessage).id as string | number, Array.isArray(body));
+        }
+      }
       ev.reason = "no_token";
       return unauthorized(res, false, profile);
     }
-    if (!keys && token && !token.startsWith("pbo_at_")) return unauthorized(res, true, profile);
-    ev.auth = anonymousList ? "anonymous_list" : keys ? "api_key" : "oauth";
+    if (!keys && token && !token.startsWith("pbo_at_")) {
+      unauthPerMinute.take(address, MAX_UNAUTH_PER_MIN);
+      return unauthorized(res, true, profile);
+    }
+    ev.auth = keys ? "api_key" : "oauth";
+
+    // An address that has already sent its share of requests with no credential or a bad one
+    // does not get new credentials checked for it: each check is a request to the API.
+    const credId = credentialId(keys ? keys.apiKey + "\n" + keys.secretApiKey : token!);
+    const cachedGood = keys ? keyCache.get(credId) : tokenCache.get(token!);
+    if (!(cachedGood && cachedGood.until > Date.now()) && unauthPerMinute.spent(address, MAX_UNAUTH_PER_MIN)) {
+      ev.reason = "rate_limited_unauthenticated";
+      return tooMany(res, "Too many requests with credentials that were refused from this address. Try again in a minute.", 30);
+    }
 
     let valid: boolean;
     try {
-      const check = anonymousList ? { ok: true, conn: null } : keys ? await keyPairIsValid(keys) : await tokenIsValid(token!);
+      const check = keys ? await keyPairIsValid(keys) : await tokenIsValid(token!);
       valid = check.ok;
       ev.conn = check.conn;
-    } catch {
-      ev.reason = "api_unreachable";
+    } catch (e) {
+      ev.reason = (e as Error).message === "busy" ? "validation_busy" : "api_unreachable";
       return send(res, 503, { error: "temporarily_unavailable" }, { "Retry-After": "5" });
     }
     if (!valid) {
+      unauthPerMinute.take(address, MAX_UNAUTH_PER_MIN);
       ev.reason = keys ? "invalid_api_key" : "invalid_token";
       return unauthorized(res, true, profile);
     }
@@ -455,20 +705,76 @@ const server = http.createServer(async (req, res) => {
       return send(res, 405, { error: "method_not_allowed" }, { Allow: "POST" });
     }
 
-    if (body === undefined) {
-      try {
-        body = await readJson(req);
-      } catch (e) {
-        ev.reason = (e as Error).message;
-        return send(res, (e as Error).message === "too_large" ? 413 : 400, { error: (e as Error).message });
-      }
+    // Only so many requests are worked on at once, in total and for one caller. The rest
+    // are told to come back, which costs nothing here; working on them all is what ran the
+    // process out of memory. A slot is held until the response has been taken or dropped.
+    const caller = ev.conn ?? credId.slice(0, 32);
+    const mine = inflightBy.get(caller) ?? 0;
+    if (inflight >= MAX_INFLIGHT || mine >= MAX_INFLIGHT_PER_CALLER) {
+      ev.reason = mine >= MAX_INFLIGHT_PER_CALLER ? "too_many_open_requests" : "server_busy";
+      return tooMany(res, mine >= MAX_INFLIGHT_PER_CALLER
+        ? `This connection already has ${MAX_INFLIGHT_PER_CALLER} requests open. Wait for one to finish.`
+        : "The connector is busy. Try again in a moment.");
     }
-    // A JSON-RPC batch is answered in one response built in memory: cap it for everyone.
-    if (Array.isArray(body) && body.length > MAX_BATCH) {
+    inflight++;
+    inflightBy.set(caller, mine + 1);
+    // Whatever is being done for this request stops when its client goes away.
+    const gone = new AbortController();
+    res.once("close", () => {
+      inflight--;
+      const n = (inflightBy.get(caller) ?? 1) - 1;
+      if (n > 0) inflightBy.set(caller, n);
+      else inflightBy.delete(caller);
+      if (!res.writableFinished) gone.abort();
+    });
+
+    try {
+      body = await readJson(req);
+    } catch (e) {
+      ev.reason = (e as Error).message;
+      return send(res, (e as Error).message === "too_large" ? 413 : 400, { error: (e as Error).message });
+    }
+    const wrapped = Array.isArray(body);
+    const msgs: unknown[] = wrapped ? (body as unknown[]) : body ? [body] : [];
+    if (msgs.length > MAX_BATCH) {
       ev.reason = "batch_too_large";
       return send(res, 400, { error: "batch_too_large", max: MAX_BATCH });
     }
+    // ONE call per request. A JSON-RPC batch is answered in one response built in memory, so
+    // every per-call size is multiplied by the batch: 20 copies of the tool list, 20 copies of
+    // the reference, 20 lists of validation errors. No client needs it: the protocol dropped
+    // batches in its 2025-06-18 revision, and a client that wants calls in parallel sends them
+    // as separate requests.
+    const calls = msgs.filter(isCall) as RpcMessage[];
+    if (calls.length > 1) {
+      ev.reason = "one_call_per_request";
+      return send(res, 400, { error: "one_call_per_request", error_description: "Send each tools/call or tools/list in its own request." });
+    }
+    const call = calls[0];
+    const shape = shapeProblem(body);
+    if (shape) {
+      ev.reason = "body_too_complex";
+      const text = `The request was refused because it holds ${shape}. Send less in one call: fewer items in a list, or several smaller calls.`;
+      if (call?.method === "tools/call" && validId(call.id)) {
+        ev.methods.push("tools/call");
+        ev.tools.push({ name: str(call.params?.name, 64) ?? "?", outcome: "isError" });
+        return send(res, 200, rpcToolError(call.id, text, wrapped));
+      }
+      return send(res, 400, { error: "body_too_complex", error_description: text });
+    }
     describeRequest(body, ev);
+
+    if (call?.method === "tools/list" && msgs.length === 1 && validId(call.id)) {
+      return sendToolList(res, profile, call.id, wrapped);
+    }
+    if (call?.method === "tools/call" && typeof call.params?.name === "string" && call.params.name in KEY_TOOL_LIMITS && validId(call.id)) {
+      const name = call.params.name;
+      if (!keyToolPerHour.take(`${caller}:${name}`, KEY_TOOL_LIMITS[name])) {
+        ev.reason = "key_tool_limit";
+        if (ev.tools[0]) ev.tools[0].outcome = "isError";
+        return send(res, 200, rpcToolError(call.id, `${name} can be called ${KEY_TOOL_LIMITS[name]} times an hour on one connection, and this connection has used them. Try again later, or create the key at https://porkbun.com/account/api.`, wrapped));
+      }
+    }
 
     // Keep a copy of the JSON response (capped) to read tool outcomes, error
     // codes and transport rejections from. Only summarised, never logged.
@@ -499,20 +805,9 @@ const server = http.createServer(async (req, res) => {
       return origEnd(chunk, ...rest);
     };
 
-    const mcp = buildServer(() => (anonymousList
-      ? { ...baseConfig, apiKey: "", secretApiKey: "", viaConnector: true }
-      : keys
-      ? { ...baseConfig, apiKey: keys.apiKey, secretApiKey: keys.secretApiKey, viaConnector: true }
-      : { ...baseConfig, bearerToken: token! }), {
-      exclude: profile.exclude,
-      omitParams: profile.omitParams,
-      hosted: true,
-      describe: (name, description) => describeFor(profile, name, description),
-      instructions: profile.instructions,
-      transformResult: profile.redactKeys?.length
-        ? (_name, result) => redact(result, profile.redactKeys!, "[hidden on this connection; see API settings at porkbun.com/account/api]")
-        : undefined,
-    });
+    const mcp = buildServer(() => (keys
+      ? { ...baseConfig, apiKey: keys.apiKey, secretApiKey: keys.secretApiKey, viaConnector: true, signal: gone.signal, callerId: caller }
+      : { ...baseConfig, bearerToken: token!, signal: gone.signal, callerId: caller }), buildOptionsFor(profile));
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
 
     res.on("close", () => {
@@ -533,8 +828,24 @@ process.on("unhandledRejection", (err) => {
   console.error(`${new Date().toISOString()} unhandledRejection:`, err instanceof Error ? err.message : err);
 });
 
-server.listen(PORT, HOST, () => {
-  console.log(`porkbun-mcp hosted connector on ${HOST}:${PORT} serving ${PROFILES.map((p) => PUBLIC_URL + p.path).join(", ")} (issuer ${ISSUER}, API ${baseConfig.baseUrl})`);
+// A client that stops sending, or stops reading its answer, does not keep its
+// socket (and the request slot and memory behind it) for ever.
+server.requestTimeout = 30_000;
+server.headersTimeout = 15_000;
+server.timeout = SOCKET_IDLE_MS;
+server.keepAliveTimeout = 125_000;
+server.maxConnections = 4_000;
+
+// Nothing is served until the tool lists are built and the bound on validation
+// errors has been seen to hold: a start-up that fails here exits, and the deploy
+// (or the previous version still running elsewhere) shows it at once.
+buildToolLists().then(() => {
+  server.listen(PORT, HOST, () => {
+    console.log(`porkbun-mcp hosted connector on ${HOST}:${PORT} serving ${PROFILES.map((p) => PUBLIC_URL + p.path).join(", ")} (issuer ${ISSUER}, API ${baseConfig.baseUrl})`);
+  });
+}).catch((err) => {
+  console.error(`${new Date().toISOString()} start-up check failed:`, err instanceof Error ? err.message : err);
+  process.exit(1);
 });
 
 for (const sig of ["SIGTERM", "SIGINT"] as const) {

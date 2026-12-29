@@ -1,0 +1,107 @@
+const B = "http://127.0.0.1:8787";
+const good = { "X-API-Key": "pk1_good_aaaaaaaa", "X-Secret-API-Key": "sk1_good_aaaaaaaa" };
+let fails = 0;
+const ok = (name, cond, note = "") => { console.log(`${cond ? "PASS" : "FAIL"}  ${name}${note ? "  [" + note + "]" : ""}`); if (!cond) fails++; };
+const post = async (path, body, headers = {}, raw = false) => {
+  const t = Date.now();
+  const r = await fetch(B + path, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers }, body: raw ? body : JSON.stringify(body) });
+  const text = await r.text();
+  let json; try { json = JSON.parse(text); } catch {}
+  return { status: r.status, text, json, ms: Date.now() - t, headers: r.headers };
+};
+const callMsg = (name, args, id = 1) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } });
+const stats = async () => (await fetch("http://127.0.0.1:9001/_stats")).json();
+const rss = async () => { const r = await fetch(B + "/health"); return r.status; };
+const toolText = (r) => r.json?.result?.content?.[0]?.text ?? "";
+
+// ── normal behaviour still works
+let r = await post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" });
+ok("anonymous tools/list answers", r.status === 200 && r.json?.result?.tools?.length > 100, `${r.json?.result?.tools?.length} tools, ${r.text.length} bytes, ${r.ms} ms`);
+const nTools = r.json?.result?.tools?.length;
+r = await post("/mcp/no-purchases", { jsonrpc: "2.0", id: "a", method: "tools/list" });
+ok("anonymous tools/list on /mcp/no-purchases is its own list", r.status === 200 && r.json?.result?.tools?.length < nTools && r.json.id === "a", `${r.json?.result?.tools?.length} tools`);
+r = await post("/mcp", { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } } });
+ok("anonymous initialize is still 401 with WWW-Authenticate", r.status === 401 && /resource_metadata/.test(r.headers.get("www-authenticate") || ""));
+r = await post("/mcp", { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } } }, good);
+ok("initialize with a key pair", r.status === 200 && r.json?.result?.serverInfo?.name === "porkbun-mcp");
+r = await post("/mcp", { jsonrpc: "2.0", id: 7, method: "tools/list" }, good);
+ok("authenticated tools/list", r.status === 200 && r.json?.result?.tools?.length === nTools && r.json.id === 7);
+r = await post("/mcp", callMsg("read_doc", { topic: "full" }), good);
+ok("read_doc full returns the reference", r.status === 200 && toolText(r).length > 500000, `${toolText(r).length} chars`);
+r = await post("/mcp", callMsg("list_domains", {}), good);
+ok("an ordinary API tool call works", r.status === 200 && !r.json?.result?.isError, toolText(r).slice(0, 60).replace(/\s+/g, " "));
+r = await post("/mcp", [{ jsonrpc: "2.0", method: "notifications/initialized" }, callMsg("list_doc_topics", {})], good);
+ok("a notification plus one call in a batch is accepted", r.status === 200);
+
+// ── report 1: lists of invalid items
+r = await post("/mcp", callMsg("request_api_key", { name: "x", scopes: new Array(100000).fill(0) }), good);
+ok("100,000 invalid list items: refused with a short readable error", r.status === 200 && r.json?.result?.isError && r.text.length < 1000, `${r.text.length} bytes, ${r.ms} ms`);
+r = await post("/mcp", callMsg("import_dns_records", { domain: "example.com", records: new Array(900).fill({}) }), good);
+ok("900 empty records (inside the shape limit): error text is bounded", r.status === 200 && r.json?.result?.isError && r.text.length < 2600 && /and \d+ more/.test(toolText(r)), `${r.text.length} bytes, ${r.ms} ms`);
+r = await post("/mcp", new Array(5).fill(0).map((_, i) => callMsg("request_api_key", { name: "x", scopes: new Array(100).fill(0) }, i + 1)), good);
+ok("batch of 5 calls: refused (one call per request)", r.status === 400 && r.json?.error === "one_call_per_request");
+r = await post("/mcp", new Array(20).fill(0).map((_, i) => ({ jsonrpc: "2.0", id: i + 1, method: "tools/list" })), good);
+ok("authenticated batch of 20 tools/list: refused", r.status === 400);
+r = await post("/mcp", new Array(6).fill({ jsonrpc: "2.0", method: "notifications/x" }), good);
+ok("more than 5 messages: refused", r.status === 400 && r.json?.error === "batch_too_large");
+// deep nesting
+let deep = "0"; for (let i = 0; i < 5000; i++) deep = "[" + deep + "]";
+r = await post("/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_doc","arguments":{"topic":${deep}}}}`, good, true);
+ok("5,000 levels of nesting: refused with a short error", r.status === 200 && r.json?.result?.isError && /nested/.test(toolText(r)));
+
+// ── report 2: big replies and open requests
+const many = await Promise.all(new Array(30).fill(0).map(() => post("/mcp", callMsg("mock_call", { path: "slow" }), good)));
+const s200 = many.filter((x) => x.status === 200).length, s429 = many.filter((x) => x.status === 429).length;
+ok("30 slow calls open at once from one caller: 8 served, the rest 429", s200 === 8 && s429 === 22, `${s200} x 200, ${s429} x 429`);
+ok("... and the 429 carries Retry-After", many.find((x) => x.status === 429)?.headers.get("retry-after") === "2");
+const callers = new Array(7).fill(0).map((_, c) => ({ "X-API-Key": "pk1_good_caller" + c + "aaa", "X-Secret-API-Key": "sk1_good_aaaaaaaa" }));
+for (const h of callers) await post("/mcp", callMsg("list_doc_topics", {}), h);   // validate each first
+const wide = await Promise.all(callers.flatMap((h) => new Array(8).fill(0).map(() => post("/mcp", callMsg("mock_call", { path: "slow" }), h))));
+const w200 = wide.filter((x) => x.status === 200).length;
+ok("7 callers x 8 open requests (56): 48 served in total, the rest 429", w200 === 48 && wide.length - w200 === 8, `${w200} x 200, ${wide.length - w200} x 429`);
+r = await post("/mcp", callMsg("list_doc_topics", {}), good);
+ok("... and the slots come back when the requests finish", r.status === 200);
+let st = await stats();
+// ── mock_call path
+r = await post("/mcp", callMsg("mock_call", { path: "../apikey/request" }), good);
+st = await stats();
+ok("mock_call ../ is refused and nothing is sent upstream", r.json?.result?.isError && !st.publicCalls.some((c) => c.u.includes("apikey/request")));
+r = await post("/mcp", callMsg("mock_call", { path: "dns/create/example.com" }), good);
+ok("mock_call with a normal path still works", r.status === 200 && !r.json?.result?.isError);
+r = await post("/mcp", callMsg("read_doc", { topic: ".." }), good);
+ok("read_doc '..' stays inside /llms", r.status === 200 && /# docs \/llms/.test(toolText(r)));
+
+// ── report 4: shared quota
+let served = 0, limited = 0;
+for (let i = 0; i < 8; i++) { r = await post("/mcp", callMsg("request_api_key", { name: "x" }), good); if (r.json?.result?.isError) limited++; else served++; }
+ok("request_api_key: 5 an hour per connection, then a readable refusal", served === 5 && limited === 3, `${served} served, ${limited} refused`);
+st = await stats();
+ok("... and the API is told which caller it was", st.publicCalls.filter((c) => c.u.endsWith("/apikey/request")).every((c) => /^[a-f0-9]{8,64}$/.test(c.caller || "")), st.publicCalls.find((c) => c.u.endsWith("/apikey/request"))?.caller);
+
+// ── bad credentials: not re-checked, and capped per address
+const before = (await stats()).pings;
+const bad = { "X-API-Key": "pk1_bad_aaaaaaaaa", "X-Secret-API-Key": "sk1_bad_aaaaaaaaa" };
+for (let i = 0; i < 10; i++) r = await post("/mcp", callMsg("list_domains", {}), bad);
+ok("the same bad key 10 times: one check at the API", (await stats()).pings - before === 1 && r.status === 401, `${(await stats()).pings - before} pings`);
+const before2 = (await stats()).pings;
+let got429 = 0;
+for (let i = 0; i < 80; i++) { r = await post("/mcp", callMsg("list_domains", {}), { "X-API-Key": "pk1_bad_" + String(i).padStart(9, "b"), "X-Secret-API-Key": "sk1_bad_aaaaaaaaa" }); if (r.status === 429) got429++; }
+const pingsFor80 = (await stats()).pings - before2;
+ok("80 different bad keys from one address: checks stop at the per-minute limit", pingsFor80 < 60 && got429 > 20, `${pingsFor80} pings, ${got429} x 429`);
+r = await post("/mcp", callMsg("list_doc_topics", {}), good);
+ok("... while a caller with a good credential is still served", r.status === 200 && !r.json?.result?.isError);
+r = await post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" });
+ok("... and anonymous requests from that address are told to wait", r.status === 429);
+
+// ── memory: replay the reported attacks and look at the process
+const oneMb = JSON.stringify(new Array(5).fill(0).map((_, i) => callMsg("request_api_key", { name: "x", scopes: new Array(99000).fill(0) }, i + 1)));
+for (let i = 0; i < 10; i++) r = await post("/mcp", oneMb, good, true);
+ok(`report 1 as sent (1 MB batch of 5 x 99,000 zeros), 10 times: refused, process alive`, r.status === 400 && (await rss()) === 200, `${oneMb.length} bytes each`);
+const batch20 = new Array(20).fill(0).map((_, i) => callMsg("read_doc", { topic: "full" }, i + 1));
+const flood = await Promise.all(new Array(20).fill(0).map(() => post("/mcp", batch20, good)));
+ok("report 2 as sent (20 batches of 20 read_doc full at once): refused, process alive", flood.every((x) => x.status === 400 || x.status === 429) && (await rss()) === 200);
+const recs = new Array(20).fill(0).map((_, i) => callMsg("import_dns_records", { domain: "example.com", records: new Array(15000).fill({}) }, i + 1));
+r = await post("/mcp", recs, good);
+ok("the 882 KB import_dns_records batch: refused, process alive", r.status === 400 && (await rss()) === 200);
+console.log(fails ? `\n${fails} FAILED` : "\nall passed");
+process.exit(fails ? 1 : 0);

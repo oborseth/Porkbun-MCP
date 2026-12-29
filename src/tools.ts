@@ -226,6 +226,7 @@ async function retryOnRateLimit<T>(fn: () => Promise<T>): Promise<T> {
   } catch (err) {
     if (err instanceof PorkbunApiError && err.code === "RATE_LIMIT_EXCEEDED" && err.ttlRemaining !== undefined && err.ttlRemaining <= RATE_LIMIT_MAX_WAIT_S) {
       await new Promise((r) => setTimeout(r, (Math.max(0, err.ttlRemaining!) + 1) * 1000));
+      // If the caller went away while this waited, the retry fails at once on its signal.
       return await fn();
     }
     throw err;
@@ -592,7 +593,7 @@ const request_api_key: Tool = {
     "Start creating a new LIVE Porkbun API key that the account holder approves in their browser (no credentials needed to call this). Returns `authUrl`: give it to the user to open, sign in and approve. Then call `retrieve_api_key` with the `requestToken` and `codeVerifier` from this result to receive the new key pair, once. Ask for only the permissions the work needs with `scopes` (any of read, dns, domains, email, hosting, purchase, funding, account; `read` is always included): for example `[\"dns\"]` for DNS work, or everything except `purchase` and `funding` to manage without buying. Leave `scopes` out only if the key must buy. If the work only concerns certain domains, also pass `domains` (up to 100): the key can then touch only those, and any other domain returns DOMAIN_NOT_ALLOWED. The user sees the requested permissions and domains on the approval page and may grant less, never more (domains not in their account are refused, and they may also limit a key that asked for no domains), so check `scopes` and `domains` in `retrieve_api_key` or `ping` on the new key. The link is valid for 30 minutes. For a throwaway test key with fake credit, use `create_sandbox_key` instead.",
   inputSchema: {
     name: z.string().min(1).max(255).describe("A name the user will recognise on the approval page and in their key list, e.g. `Claude Code - mcp testing`."),
-    scopes: z.array(z.enum(SCOPE_NAMES)).optional().describe("Permissions for the key. Omit for full access (including buying)."),
+    scopes: z.array(z.enum(SCOPE_NAMES)).max(SCOPE_NAMES.length).optional().describe("Permissions for the key. Omit for full access (including buying)."),
     domains: z.array(z.string().min(3).max(253)).max(100).optional().describe("Domains to limit the key to, e.g. `[\"example.com\"]`. Omit for a key that can use every domain in the account."),
   },
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
@@ -723,7 +724,15 @@ const mock_call: Tool = {
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   handler: async (config, args) => {
     let path = "/mock";
-    if (args.path) path += "/" + String(args.path).replace(/^\/+/, "");
+    if (args.path) {
+      // Path segments of letters, digits, dot, dash and underscore only, and no "." or ".."
+      // segment: "../apikey/request" used to leave /mock and reach any API path as an
+      // unauthenticated POST from the connector's address.
+      const p = String(args.path).replace(/^\/+/, "");
+      if (p.length > 200 || !p.split("/").every((seg) => /^[A-Za-z0-9._-]+$/.test(seg) && seg !== "." && seg !== ".."))
+        throw new Error("`path` must be an endpoint path such as `domain/listAll` or `dns/create/example.com`: letters, digits, dots, dashes and underscores between slashes.");
+      path += "/" + p;
+    }
     if (args.error) path += (path.includes("?") ? "&" : "?") + "status=error";
     return await callPublic(config, path);
   },
@@ -2600,6 +2609,8 @@ function docPathForTopic(topic: string): string {
   if (t === "full" || t === "all" || t === "everything" || t === "reference") return "/llms-full.txt";
   // Already a path like "llms/dns" or "dns" → normalize to /llms/<slug>.
   const slug = t.replace(/^llms\//, "");
+  // "." and ".." survive encodeURIComponent and would climb out of /llms/.
+  if (slug === "." || slug === "..") return "/llms";
   return `/llms/${encodeURIComponent(slug)}`;
 }
 
