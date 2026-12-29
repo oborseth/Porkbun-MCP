@@ -95,10 +95,19 @@ connection's API key), `auth` (`oauth` or `api_key`), and `reason` for rejected
 requests (`no_token`, `invalid_token`, `invalid_api_key`, `bad_json`, `too_large`, `method_GET`, or the
 transport's error message). Never tokens, keys, tool arguments or results.
 
-The unit is sandboxed (read-only filesystem, no home, no new privileges, 768 MB
-memory cap, Node heap capped at 560 MB) and always restarts on failure: it never
+The unit is sandboxed (read-only filesystem, no home, no new privileges, 640 MB
+memory cap, Node heap capped at 480 MB) and always restarts on failure: it never
 gives up, because there is one instance and a unit left in the failed state is
 an outage until someone starts it by hand.
+
+## Two processes on one box
+
+Set `SECOND_PORT=8788` in `/etc/porkbun-mcp.env`, allow that port from the ALB in
+the security group, run `deploy.sh` (it writes and starts unit `porkbun-mcp-2`),
+then register the instance a second time in the ALB target group on that port.
+Both processes share the build, the settings and the egress address. A deploy
+restarts them one at a time, so it no longer takes the connector down, and one
+process dying leaves the other serving. The limits below are per process.
 
 ## Limits (one process serves everyone)
 

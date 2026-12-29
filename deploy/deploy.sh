@@ -29,13 +29,23 @@ as_svc() { sudo -u "$USER_NAME" env HOME="$BASE" "$@"; }
 g() { as_svc git -C "$APP" "$@"; }
 
 PORT="$(grep -E '^PORT=' "$ENV_FILE" | cut -d= -f2)"; PORT="${PORT:-8787}"
+# A second process on this box, when SECOND_PORT is set in the env file (e.g. SECOND_PORT=8788):
+# the same build and settings, listening on that port, as unit $SVC-2. The load balancer has both
+# ports as targets, and a deploy restarts them one at a time, each only after the other answers
+# /health, so a deploy (or one process dying) is no longer an outage. Leave it unset for one process.
+SECOND_PORT="$(grep -E '^SECOND_PORT=' "$ENV_FILE" | cut -d= -f2 || true)"
 
-healthy() {
-	for i in $(seq 1 20); do
-		curl -fsS "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && return 0
+healthy_on() {
+	for i in $(seq 1 30); do
+		curl -fsS "http://127.0.0.1:$1/health" >/dev/null 2>&1 && return 0
 		sleep 1
 	done
 	return 1
+}
+
+healthy() {
+	healthy_on "$PORT" || return 1
+	[ -z "$SECOND_PORT" ] || healthy_on "$SECOND_PORT"
 }
 
 build_and_restart() {
@@ -45,8 +55,23 @@ build_and_restart() {
 	[ -f "$APP/dist/http.js" ] || return 1
 	# The unit ships in the repo; pick up any change to it.
 	install -m 0644 "$APP/deploy/porkbun-mcp.service" "/etc/systemd/system/$SVC.service"
+	if [ -n "$SECOND_PORT" ]; then
+		# The second unit is the first with a port argument, written here so the two cannot drift.
+		sed -e "s#^Description=.*#& (second process, port $SECOND_PORT)#" \
+		    -e "s#dist/http.js\$#dist/http.js --port=$SECOND_PORT#" \
+		    "$APP/deploy/porkbun-mcp.service" > "/etc/systemd/system/$SVC-2.service"
+		chmod 0644 "/etc/systemd/system/$SVC-2.service"
+		grep -q -- "--port=$SECOND_PORT" "/etc/systemd/system/$SVC-2.service" || return 1
+	fi
 	systemctl daemon-reload
 	systemctl restart "$SVC"
+	if [ -n "$SECOND_PORT" ]; then
+		# One at a time: the second keeps serving while the first restarts, and is only
+		# restarted once the first answers again.
+		healthy_on "$PORT" || return 1
+		systemctl enable "$SVC-2" >/dev/null 2>&1 || true
+		systemctl restart "$SVC-2"
+	fi
 }
 
 cd "$APP"

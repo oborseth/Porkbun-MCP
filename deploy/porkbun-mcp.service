@@ -20,7 +20,7 @@ EnvironmentFile=/etc/porkbun-mcp.env
 # The heap limit is set below MemoryMax on purpose: Node then fails one
 # allocation with an error it can report, instead of the kernel killing the
 # whole process without a word when the cgroup limit is reached.
-ExecStart=/usr/bin/node-22 --max-old-space-size=560 /opt/porkbun-mcp/app/dist/http.js
+ExecStart=/usr/bin/node-22 --max-old-space-size=480 /opt/porkbun-mcp/app/dist/http.js
 
 Restart=always
 RestartSec=2
@@ -51,7 +51,8 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 SystemCallArchitectures=native
 
-MemoryMax=768M
+# Two of these can run on the box (deploy.sh SECOND_PORT); a normal day peaks around 160 MB.
+MemoryMax=640M
 TasksMax=512
 LimitNOFILE=65536
 

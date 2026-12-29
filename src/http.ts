@@ -41,7 +41,10 @@ import { PROFILES, describeFor, redact, type Profile } from "./profiles.js";
 dns.setDefaultResultOrder("ipv4first");
 net.setDefaultAutoSelectFamily(false);
 
-const PORT = Number(process.env.PORT || 8787);
+// `--port=N` on the command line wins over PORT, so a second process on the same box can share the
+// environment file and differ only in its unit's ExecStart (deploy/deploy.sh, SECOND_PORT).
+const portArg = process.argv.find((a) => a.startsWith("--port="));
+const PORT = Number((portArg && portArg.slice(7)) || process.env.PORT || 8787);
 const HOST = process.env.HOST || "127.0.0.1";
 const PUBLIC_URL = (process.env.MCP_PUBLIC_URL || "https://mcp.porkbun.com").replace(/\/$/, "");
 const ISSUER = (process.env.OAUTH_ISSUER || "https://porkbun.com").replace(/\/$/, "");
