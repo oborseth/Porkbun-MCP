@@ -95,8 +95,8 @@ connection's API key), `auth` (`oauth` or `api_key`), and `reason` for rejected
 requests (`no_token`, `invalid_token`, `invalid_api_key`, `bad_json`, `too_large`, `method_GET`, or the
 transport's error message). Never tokens, keys, tool arguments or results.
 
-The unit is sandboxed (read-only filesystem, no home, no new privileges, 640 MB
-memory cap, Node heap capped at 480 MB) and always restarts on failure: it never
+The unit is sandboxed (read-only filesystem, no home, no new privileges, 512 MB
+memory cap, Node heap capped at 384 MB) and always restarts on failure: it never
 gives up, because there is one instance and a unit left in the failed state is
 an outage until someone starts it by hand.
 
@@ -132,8 +132,12 @@ the request as a whole, not per tool, in `src/http.ts` (see "Limits" there),
 - Every request to Porkbun has a time limit and a size limit and is dropped when
   the client goes away; documentation pages are cached for five minutes.
 
-On SIGTERM the process stops accepting, finishes what is in work (up to 25
-seconds), and exits; the unit's `TimeoutStopSec` is 30.
+On SIGTERM `/health` answers 503 and the process keeps serving for
+`MCP_STOP_GRACE_MS` (0 by default; with two processes set it to the target group's
+health check interval x unhealthy threshold plus a second, so the ALB has stopped
+sending to it). Then it stops accepting, finishes what is in work (up to 25
+seconds), and exits; the unit's `TimeoutStopSec` of 95 is the backstop.
+`/health` reports `build`, the deployed commit.
 
 Start-up builds the tool lists and checks that validation errors are bounded on
 the installed SDK version; if that check fails the process exits instead of serving.

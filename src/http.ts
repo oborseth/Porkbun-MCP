@@ -20,6 +20,7 @@
  * silent refresh.
  */
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import dns from "node:dns";
 import http from "node:http";
 import net from "node:net";
@@ -126,6 +127,20 @@ const OPENAI_APPS_CHALLENGE = (process.env.OPENAI_APPS_CHALLENGE || "").trim();
 // forbids) lives in profiles.ts. Every path shares the same OAuth server, tokens
 // and API; only the tool list differs.
 const PROFILE_BY_PATH = new Map<string, Profile>(PROFILES.map((p) => [p.path, p]));
+
+// Which build this is, for /health: the version is not bumped for hosted-only changes, so it could
+// not tell one deploy from the next. The deploy checks out a commit (detached HEAD), so .git/HEAD
+// holds its hash; anything else, or no checkout at all, reports "unknown".
+const BUILD = (() => {
+  try {
+    let head = readFileSync(new URL("../.git/HEAD", import.meta.url), "utf8").trim();
+    const ref = /^ref: (refs\/[A-Za-z0-9._\/-]+)$/.exec(head);
+    if (ref && !ref[1].includes("..")) head = readFileSync(new URL(`../.git/${ref[1]}`, import.meta.url), "utf8").trim();
+    return /^[0-9a-f]{40}$/.test(head) ? head.slice(0, 7) : "unknown";
+  } catch {
+    return "unknown";
+  }
+})();
 
 const baseConfig: PorkbunConfig = { ...loadConfig(), apiKey: "", secretApiKey: "" };
 
@@ -529,6 +544,9 @@ const keyToolPerHour = new Counters(3_600_000);
 
 // Requests being worked on, in total and per caller.
 let inflight = 0;
+// Set by SIGTERM/SIGINT (see the end of this file).
+let stopping = false;
+let draining = false;
 const inflightBy = new Map<string, number>();
 
 const tooMany = (res: http.ServerResponse, why: string, retryAfter = 2) =>
@@ -597,6 +615,10 @@ async function buildToolLists() {
 
 const server = http.createServer(async (req, res) => {
   const started = Date.now();
+  // While draining, every answer tells its client the connection is closing. Set here, first thing:
+  // a second "request" listener would run after this one had already answered the paths that
+  // answer at once (/health, a 401), and setting a header then throws.
+  if (draining) res.setHeader("Connection", "close");
   // A request-target Node accepts but WHATWG URL rejects ("//", "http://", "//[::1") used to throw
   // here, outside the try below: an unhandled rejection that exits Node 22, so one request killed
   // the process and ten in a minute stopped systemd restarting it (bug bounty HS 3550424873).
@@ -639,7 +661,10 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && path === "/health") {
-      return send(res, 200, { ok: true, version: SERVER_VERSION });
+      // 503 from the moment a stop is asked for, so the load balancer takes this target out
+      // while it is still answering (see the SIGTERM handler).
+      if (stopping) return send(res, 503, { ok: false, stopping: true, version: SERVER_VERSION, build: BUILD });
+      return send(res, 200, { ok: true, version: SERVER_VERSION, build: BUILD });
     }
 
     const profile = PROFILE_BY_PATH.get(path);
@@ -880,31 +905,37 @@ buildToolLists().then(() => {
 });
 
 // Stopping: finish what is in work, then leave, within a time limit. server.close() alone waits for
-// every keep-alive connection from the load balancer to end, and those do not end by themselves: a
-// restart sat for 90 seconds, answering no health check and a third of the traffic, until systemd
-// killed it (2026-12-28). So: stop accepting, tell clients on each remaining response that the
-// connection is closing, drop the connections that are idle, and exit when nothing is in work or
-// after DRAIN_MS, whichever comes first (the unit's TimeoutStopSec is just above that).
+// every keep-alive connection from the load balancer to end, and those do not end by themselves.
+//
+//  1. /health answers 503 at once, and for STOP_GRACE_MS the process keeps accepting and serving
+//     as normal. Set that to the target group's health check interval x unhealthy threshold (plus a
+//     second) and the load balancer has stopped sending here before the listener closes, so a
+//     restart with a second process running loses no request. 0 (the default) skips this step.
+//  2. Stop accepting, tell clients on each remaining response that the connection is closing, drop
+//     the connections that are idle, and exit when nothing is in work or after DRAIN_MS.
+// STOP_GRACE_MS + DRAIN_MS must stay under the unit's TimeoutStopSec.
+const STOP_GRACE_MS = Math.min(num("MCP_STOP_GRACE_MS", 0), 60_000);
 const DRAIN_MS = 25_000;
-let stopping = false;
-server.on("request", (_req, res) => {
-  if (stopping) res.setHeader("Connection", "close");
-});
+function drainAndExit() {
+  draining = true;
+  server.close(() => process.exit(0));
+  server.closeIdleConnections();
+  const started = Date.now();
+  const tick = setInterval(() => {
+    server.closeIdleConnections();
+    if (inflight <= 0 || Date.now() - started > DRAIN_MS) {
+      clearInterval(tick);
+      server.closeAllConnections();
+      process.exit(0);
+    }
+  }, 250);
+}
 for (const sig of ["SIGTERM", "SIGINT"] as const) {
   process.on(sig, () => {
     if (stopping) return;
     stopping = true;
-    console.log(`${new Date().toISOString()} ${sig}: stopping, ${inflight} in work`);
-    server.close(() => process.exit(0));
-    server.closeIdleConnections();
-    const started = Date.now();
-    const tick = setInterval(() => {
-      server.closeIdleConnections();
-      if (inflight <= 0 || Date.now() - started > DRAIN_MS) {
-        clearInterval(tick);
-        server.closeAllConnections();
-        process.exit(0);
-      }
-    }, 250);
+    console.log(`${new Date().toISOString()} ${sig}: stopping, ${inflight} in work, ${STOP_GRACE_MS} ms before the listener closes`);
+    if (STOP_GRACE_MS > 0) setTimeout(drainAndExit, STOP_GRACE_MS);
+    else drainAndExit();
   });
 }

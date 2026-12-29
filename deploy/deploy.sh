@@ -62,6 +62,10 @@ build_and_restart() {
 		    "$APP/deploy/porkbun-mcp.service" > "/etc/systemd/system/$SVC-2.service"
 		chmod 0644 "/etc/systemd/system/$SVC-2.service"
 		grep -q -- "--port=$SECOND_PORT" "/etc/systemd/system/$SVC-2.service" || return 1
+		# A unit systemd would refuse is caught here, before anything is restarted.
+		if command -v systemd-analyze >/dev/null 2>&1; then
+			systemd-analyze verify "/etc/systemd/system/$SVC-2.service" 2>&1 | grep -iE "$SVC-2.service:.*(unknown|invalid|failed|error)" && return 1
+		fi
 	fi
 	systemctl daemon-reload
 	systemctl restart "$SVC"

@@ -20,13 +20,15 @@ EnvironmentFile=/etc/porkbun-mcp.env
 # The heap limit is set below MemoryMax on purpose: Node then fails one
 # allocation with an error it can report, instead of the kernel killing the
 # whole process without a word when the cgroup limit is reached.
-ExecStart=/usr/bin/node-22 --max-old-space-size=480 /opt/porkbun-mcp/app/dist/http.js
+ExecStart=/usr/bin/node-22 --max-old-space-size=384 /opt/porkbun-mcp/app/dist/http.js
 
 Restart=always
 RestartSec=2
-# The process drains for up to 25 seconds on SIGTERM (src/http.ts DRAIN_MS) and then exits by
-# itself. The default of 90 seconds is how long a restart used to hang before systemd killed it.
-TimeoutStopSec=30
+# On SIGTERM the process keeps serving for MCP_STOP_GRACE_MS while /health says 503 (so the
+# load balancer stops sending to it), then drains for up to 25 seconds and exits by itself
+# (src/http.ts). This is the backstop above both; the default of 90 seconds was how long a
+# restart once hung before systemd killed it.
+TimeoutStopSec=95
 
 # It is stateless and holds no data, so it gets almost nothing: no writable
 # filesystem, no home directory, no new privileges, no way to see other
@@ -52,7 +54,7 @@ AmbientCapabilities=
 SystemCallArchitectures=native
 
 # Two of these can run on the box (deploy.sh SECOND_PORT); a normal day peaks around 160 MB.
-MemoryMax=640M
+MemoryMax=512M
 TasksMax=512
 LimitNOFILE=65536
 
