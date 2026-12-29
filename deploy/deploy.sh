@@ -34,6 +34,11 @@ PORT="$(grep -E '^PORT=' "$ENV_FILE" | cut -d= -f2)"; PORT="${PORT:-8787}"
 # ports as targets, and a deploy restarts them one at a time, each only after the other answers
 # /health, so a deploy (or one process dying) is no longer an outage. Leave it unset for one process.
 SECOND_PORT="$(grep -E '^SECOND_PORT=' "$ENV_FILE" | cut -d= -f2 || true)"
+# Seconds to leave between restarting the first process and the second. A restarted process
+# answers /health here at once, but the load balancer sends it nothing until it has passed
+# "healthy threshold" checks in a row: restart the second before that and both are out.
+# Set to the target group's health check interval x healthy threshold, plus a few seconds.
+ROLL_WAIT_S="$(grep -E '^ROLL_WAIT_S=' "$ENV_FILE" | cut -d= -f2 || true)"; ROLL_WAIT_S="${ROLL_WAIT_S:-0}"
 
 healthy_on() {
 	for i in $(seq 1 30); do
@@ -82,6 +87,10 @@ build_and_restart() {
 		# One at a time: the second keeps serving while the first restarts, and is only
 		# restarted once the first answers again.
 		healthy_on "$PORT" || return 1
+		if [ "$ROLL_WAIT_S" -gt 0 ] 2>/dev/null && systemctl is-active --quiet "$SVC-2"; then
+			log "Waiting ${ROLL_WAIT_S}s for the load balancer to take the first process back"
+			sleep "$ROLL_WAIT_S"
+		fi
 		systemctl enable "$SVC-2" >/dev/null 2>&1 || true
 		systemctl restart "$SVC-2"
 	fi
