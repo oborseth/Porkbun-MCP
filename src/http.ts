@@ -390,6 +390,8 @@ interface UsageEvent {
   auth?: string;
   reason?: string;
   errors?: { code?: number; message?: string }[];
+  /** Key NAMES (never values) of params._meta on a server/discover request: shows what a 2026-07-28 client sends. */
+  metaKeys?: string[];
 }
 
 // Coarse family from the User-Agent; the raw string is not logged.
@@ -421,9 +423,17 @@ function describeRequest(body: unknown, ev: UsageEvent) {
     if (!method) continue;
     ev.methods.push(method);
     if (method === "tools/call") ev.tools.push({ name: str(msg.params?.name, 64) ?? "?" });
-    if (method === "initialize") {
-      const ci = msg.params?.clientInfo as Record<string, unknown> | undefined;
-      if (ci) {
+    // Who is calling. The 2025 protocol says so once, in initialize. The 2026-07-28 protocol has no
+    // initialize: each request may carry the client's name in params._meta instead, and that is the
+    // only place a server/discover probe says who sent it. We answer those probes with "unsupported
+    // version" and the client falls back; without the name, a probe with no fallback after it could
+    // not be traced to a client (2026-12-29). Name and version only, never anything else from _meta.
+    const meta = (msg.params as { _meta?: Record<string, unknown> } | undefined)?._meta;
+    const metaInfo = meta && typeof meta === "object" ? (meta["io.modelcontextprotocol/clientInfo"] ?? meta["clientInfo"]) : undefined;
+    const ci = (method === "initialize" ? msg.params?.clientInfo : metaInfo) as Record<string, unknown> | undefined;
+    if (method === "server/discover" && meta && typeof meta === "object") ev.metaKeys = Object.keys(meta).slice(0, 12).map((k) => k.slice(0, 80));
+    if (method === "initialize" || (ci && typeof ci === "object")) {
+      if (ci && typeof ci === "object") {
         ev.client = { name: str(ci.name, 60), version: str(ci.version, 40) };
         // A client that names itself is a better guide than a bare User-Agent.
         if (ev.ua === "other" || ev.ua === "none" || ev.ua === "node") {
