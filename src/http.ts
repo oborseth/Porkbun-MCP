@@ -775,6 +775,15 @@ const server = http.createServer(async (req, res) => {
     // are told to come back, which costs nothing here; working on them all is what ran the
     // process out of memory. A slot is held until the response has been taken or dropped.
     const caller = ev.conn ?? credId.slice(0, 32);
+    // A client that went away while its credential was being checked gets no slot. "close" has
+    // already been emitted for it, so the handler below, which gives the slot back, would never
+    // run: each such request kept its slot for good, and 48 of them left every caller with
+    // "busy" until a restart (bug bounty HS 3557957976; in the code from 8cfda61). From this
+    // check to the handler being registered there is no await, so nothing can close in between.
+    if (res.destroyed || req.destroyed || req.socket.destroyed) {
+      ev.reason = "client_gone";
+      return;
+    }
     const mine = inflightBy.get(caller) ?? 0;
     if (inflight >= MAX_INFLIGHT || mine >= MAX_INFLIGHT_PER_CALLER) {
       ev.reason = mine >= MAX_INFLIGHT_PER_CALLER ? "too_many_open_requests" : "server_busy";
@@ -817,6 +826,14 @@ const server = http.createServer(async (req, res) => {
       return send(res, 400, { error: "one_call_per_request", error_description: "Send each tools/call or tools/list in its own request." });
     }
     const call = calls[0];
+    // A call must carry an id we accept, and is refused if it does not. The checks further down used
+    // to be skipped for an id they could not echo (a string over 200 characters), which let the call
+    // through to the SDK without them (bug bounty HS 3557822250). A message with no id at all is a
+    // notification: the SDK does not run it.
+    if (call && "id" in call && !validId(call.id)) {
+      ev.reason = "invalid_id";
+      return send(res, 400, { error: "invalid_id", error_description: "The JSON-RPC id must be a number, or a string of at most 200 characters." });
+    }
     const shape = shapeProblem(body);
     if (shape) {
       ev.reason = "body_too_complex";
@@ -830,11 +847,19 @@ const server = http.createServer(async (req, res) => {
     }
     describeRequest(body, ev);
 
-    if (call?.method === "tools/list" && msgs.length === 1 && validId(call.id)) {
+    // tools/list from memory, also when notifications ride along in the same POST (they get no answer).
+    const othersAreNotifications = msgs.every((m) => m === call || (!!m && typeof m === "object" && !("id" in (m as object))));
+    if (call?.method === "tools/list" && validId(call.id) && othersAreNotifications) {
       return sendToolList(res, profile, call.id, wrapped);
     }
-    if (call?.method === "tools/call" && typeof call.params?.name === "string" && call.params.name in KEY_TOOL_LIMITS && validId(call.id)) {
+    if (call?.method === "tools/call" && typeof call.params?.name === "string" && Object.hasOwn(KEY_TOOL_LIMITS, call.params.name)) {
       const name = call.params.name;
+      if (!validId(call.id)) {
+        // No id: a notification, which the SDK would not run. Refused outright so that a key tool
+        // can never be reached without passing the count below.
+        ev.reason = "invalid_id";
+        return send(res, 400, { error: "invalid_id", error_description: "This call needs a JSON-RPC id." });
+      }
       if (!keyToolPerHour.take(`${caller}:${name}`, KEY_TOOL_LIMITS[name])) {
         ev.reason = "key_tool_limit";
         if (ev.tools[0]) ev.tools[0].outcome = "isError";

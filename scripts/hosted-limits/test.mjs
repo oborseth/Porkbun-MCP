@@ -62,6 +62,37 @@ ok("7 callers x 8 open requests (56): 48 served in total, the rest 429", w200 ==
 r = await post("/mcp", callMsg("list_doc_topics", {}), good);
 ok("... and the slots come back when the requests finish", r.status === 200);
 let st = await stats();
+// ── clients that leave while their credential is being checked must not keep a slot (HS 3557957976)
+{
+  const http = await import("node:http");
+  const leave = (key) => new Promise((done) => {
+    const body = JSON.stringify(callMsg("list_doc_topics", {}));
+    const rq = http.request({ host: "127.0.0.1", port: 8787, path: "/mcp", method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "content-length": Buffer.byteLength(body), "X-API-Key": key, "X-Secret-API-Key": "sk1_good_aaaaaaaa" } });
+    rq.on("error", () => {});
+    rq.end(body);
+    setTimeout(() => { rq.destroy(); done(); }, 120);   // the mock answers this key's check after 400 ms
+  });
+  // 80 requests on 10 fresh credentials (each check is slow once, then cached for 30 s, so use new keys per wave)
+  // Ten at a time, and each wave's checks are left to finish before the next: at most 16 checks run
+  // at once, and a request refused for that reason never reaches the slot count this test is about.
+  for (let wave = 0; wave < 8; wave++) {
+    await Promise.all(new Array(10).fill(0).map((_, i) => leave(`pk1_good_slow_w${wave}k${i}aaaa`)));
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  await new Promise((r) => setTimeout(r, 500));
+  r = await post("/mcp", callMsg("list_doc_topics", {}), good);
+  ok("80 clients that left during the credential check hold no slots afterwards", r.status === 200 && !r.json?.result?.isError, `status ${r.status}`);
+  const after = await Promise.all(new Array(8).fill(0).map(() => post("/mcp", callMsg("mock_call", { path: "slow" }), good)));
+  ok("... and the full per-caller allowance is still there", after.every((x) => x.status === 200), `${after.filter((x) => x.status === 200).length} of 8`);
+}
+// ── an id the connector cannot echo is refused, not let through unchecked (HS 3557822250)
+r = await post("/mcp", { jsonrpc: "2.0", id: "x".repeat(201), method: "tools/list" }, good);
+ok("tools/list with a 201-character id: refused", r.status === 400 && r.json?.error === "invalid_id");
+r = await post("/mcp", { jsonrpc: "2.0", id: { a: 1 }, method: "tools/call", params: { name: "list_doc_topics", arguments: {} } }, good);
+ok("tools/call with an object as id: refused", r.status === 400 && r.json?.error === "invalid_id");
+r = await post("/mcp", [{ jsonrpc: "2.0", method: "notifications/initialized" }, { jsonrpc: "2.0", id: 5, method: "tools/list" }], good);
+ok("tools/list beside a notification is still answered from memory", r.status === 200 && Array.isArray(r.json) && r.json[0]?.result?.tools?.length === nTools, `${r.ms} ms`);
+
 // ── mock_call path
 r = await post("/mcp", callMsg("mock_call", { path: "../apikey/request" }), good);
 st = await stats();
@@ -75,6 +106,12 @@ ok("read_doc '..' stays inside /llms", r.status === 200 && /# docs \/llms/.test(
 let served = 0, limited = 0;
 for (let i = 0; i < 8; i++) { r = await post("/mcp", callMsg("request_api_key", { name: "x" }), good); if (r.json?.result?.isError) limited++; else served++; }
 ok("request_api_key: 5 an hour per connection, then a readable refusal", served === 5 && limited === 3, `${served} served, ${limited} refused`);
+let slipped = 0;
+for (const id of ["y".repeat(201), null, { a: 1 }, 1.5e400]) { r = await post("/mcp", { jsonrpc: "2.0", id, method: "tools/call", params: { name: "request_api_key", arguments: { name: "x" } } }, good); if (r.status === 200 && !r.json?.result?.isError) slipped++; }
+r = await post("/mcp", { jsonrpc: "2.0", method: "tools/call", params: { name: "request_api_key", arguments: { name: "x" } } }, good);
+if (r.status === 200) slipped++;
+const reqCalls = (await stats()).publicCalls.filter((c) => c.u.endsWith("/apikey/request")).length;
+ok("request_api_key past its limit with an odd id or no id: none gets through", slipped === 0 && reqCalls === 5, `${slipped} slipped, ${reqCalls} reached the API`);
 st = await stats();
 ok("... and the API is told which caller it was", st.publicCalls.filter((c) => c.u.endsWith("/apikey/request")).every((c) => /^[a-f0-9]{8,64}$/.test(c.caller || "")), st.publicCalls.find((c) => c.u.endsWith("/apikey/request"))?.caller);
 

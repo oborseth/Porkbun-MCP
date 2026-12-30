@@ -7,6 +7,11 @@ http.createServer((req, res) => {
     const u = req.url;
     const j = (o, s = 200) => { res.writeHead(s, { "content-type": "application/json" }); res.end(JSON.stringify(o)); };
     if (u === "/_stats") return j({ pings, publicCalls });
+    if (u === "/api/json/v3/ping" && String(req.headers["x-api-key"] || "").startsWith("pk1_good_slow")) {
+      // A slow credential check, for the test of clients that leave while it runs.
+      pings++;
+      return setTimeout(() => j({ status: "SUCCESS", credentialsValid: true, connectionId: createId(String(req.headers["x-api-key"])) }), 400);
+    }
     if (u === "/api/json/v3/ping") {
       pings++;
       const key = req.headers["x-api-key"] || "";
