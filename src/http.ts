@@ -552,12 +552,29 @@ function sawGood(id: string) {
 const wasGoodRecently = (id: string) => (goodRecently.get(id) ?? 0) > Date.now();
 const keyToolPerHour = new Counters(3_600_000);
 
-// Requests being worked on, in total and per caller.
-let inflight = 0;
+// Requests being worked on: the open responses themselves, each with its caller and start time.
+//
+// This was two counters (one total, one per caller), put up when a request was admitted and down
+// in its "close" handler. A count is only right while every increment meets its decrement, and for
+// one path it did not: on 2026-12-30 both processes ended up refusing every signed-in request as
+// "busy" for about an hour, with /health still 200 (bug bounty HS 3557957976). Holding the responses
+// instead means the number in work is whatever is actually still open: openSlots() drops any
+// response that has finished or been destroyed before it counts, so a missed event cannot leave a
+// slot taken, whatever the cause.
+const slots = new Map<http.ServerResponse, { caller: string; since: number }>();
+function openSlots(caller?: string): number {
+  let n = 0;
+  for (const [res, slot] of slots) {
+    if (res.destroyed || res.writableFinished || res.socket?.destroyed) slots.delete(res);
+    else if (caller === undefined || slot.caller === caller) n++;
+  }
+  return n;
+}
 // Set by SIGTERM/SIGINT (see the end of this file).
 let stopping = false;
 let draining = false;
-const inflightBy = new Map<string, number>();
+// Requests dropped because the client had gone before a slot was taken, for the minute line below.
+let clientGone = 0;
 
 const tooMany = (res: http.ServerResponse, why: string, retryAfter = 2) =>
   send(res, 429, { error: "too_many_requests", error_description: why }, { "Retry-After": String(retryAfter) });
@@ -648,13 +665,22 @@ const server = http.createServer(async (req, res) => {
 
   let ev: UsageEvent | null = null;
 
-  res.on("finish", () => {
+  // One line per request, when its answer has been sent, or when the connection closed without one
+  // (a client that left: `closed: true`, status 0). The second case used to log nothing at all, so
+  // requests that ended that way, the ones behind the slot leak, could not be seen or counted.
+  let logged = false;
+  const logRequest = (closed: boolean) => {
+    if (logged) return;
+    logged = true;
     // Never log the token or bodies.
     const ts = new Date().toISOString();
     const ms = Date.now() - started;
-    console.log(`${ts} ${req.method} ${path} ${res.statusCode} ${ms}ms`);
-    if (ev) console.log(`mcp_event ${JSON.stringify({ t: ts, status: res.statusCode, ms, ...ev })}`);
-  });
+    const status = closed ? 0 : res.statusCode;
+    console.log(`${ts} ${req.method} ${path} ${closed ? "closed" : status} ${ms}ms`);
+    if (ev) console.log(`mcp_event ${JSON.stringify({ t: ts, status, ms, ...ev, ...(closed ? { closed: true } : {}) })}`);
+  };
+  res.on("finish", () => logRequest(false));
+  res.on("close", () => logRequest(true));
 
   try {
     // Bare form (= /mcp) and the path-suffixed form for every profile: clients probe either.
@@ -673,8 +699,11 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && path === "/health") {
       // 503 from the moment a stop is asked for, so the load balancer takes this target out
       // while it is still answering (see the SIGTERM handler).
-      if (stopping) return send(res, 503, { ok: false, stopping: true, version: SERVER_VERSION, build: BUILD });
-      return send(res, 200, { ok: true, version: SERVER_VERSION, build: BUILD });
+      // inFlight is reported, never judged here: a process that is full still answers 200, because with
+      // every process full the load balancer would otherwise have no target at all. Watch the number.
+      const load = { inFlight: openSlots(), maxInFlight: MAX_INFLIGHT };
+      if (stopping) return send(res, 503, { ok: false, stopping: true, version: SERVER_VERSION, build: BUILD, ...load });
+      return send(res, 200, { ok: true, version: SERVER_VERSION, build: BUILD, ...load });
     }
 
     const profile = PROFILE_BY_PATH.get(path);
@@ -782,24 +811,21 @@ const server = http.createServer(async (req, res) => {
     // check to the handler being registered there is no await, so nothing can close in between.
     if (res.destroyed || req.destroyed || req.socket.destroyed) {
       ev.reason = "client_gone";
+      clientGone++;
       return;
     }
-    const mine = inflightBy.get(caller) ?? 0;
-    if (inflight >= MAX_INFLIGHT || mine >= MAX_INFLIGHT_PER_CALLER) {
+    const mine = openSlots(caller);
+    if (openSlots() >= MAX_INFLIGHT || mine >= MAX_INFLIGHT_PER_CALLER) {
       ev.reason = mine >= MAX_INFLIGHT_PER_CALLER ? "too_many_open_requests" : "server_busy";
       return tooMany(res, mine >= MAX_INFLIGHT_PER_CALLER
         ? `This connection already has ${MAX_INFLIGHT_PER_CALLER} requests open. Wait for one to finish.`
         : "The connector is busy. Try again in a moment.");
     }
-    inflight++;
-    inflightBy.set(caller, mine + 1);
+    slots.set(res, { caller, since: Date.now() });
     // Whatever is being done for this request stops when its client goes away.
     const gone = new AbortController();
     res.once("close", () => {
-      inflight--;
-      const n = (inflightBy.get(caller) ?? 1) - 1;
-      if (n > 0) inflightBy.set(caller, n);
-      else inflightBy.delete(caller);
+      slots.delete(res);
       if (!res.writableFinished) gone.abort();
     });
 
@@ -939,6 +965,24 @@ buildToolLists().then(() => {
   process.exit(1);
 });
 
+// Once a minute: how many requests are in work, how many callers they belong to, and how long the
+// oldest has been open. A leak shows here as a floor that only rises and an oldest age that only
+// grows, hours before anybody is refused. `full` counts the minutes this process spent at its limit.
+let minutesFull = 0;
+setInterval(() => {
+  const now = Date.now();
+  const inFlight = openSlots();
+  let oldest = 0;
+  const callers = new Set<string>();
+  for (const slot of slots.values()) {
+    callers.add(slot.caller);
+    if (now - slot.since > oldest) oldest = now - slot.since;
+  }
+  if (inFlight >= MAX_INFLIGHT) minutesFull++;
+  console.log(`mcp_stats ${JSON.stringify({ t: new Date(now).toISOString(), inFlight, max: MAX_INFLIGHT, callers: callers.size, oldestMs: oldest, clientGone, minutesFull, rssMb: Math.round(process.memoryUsage().rss / 1048576) })}`);
+  clientGone = 0;
+}, 60_000).unref();
+
 // Stopping: finish what is in work, then leave, within a time limit. server.close() alone waits for
 // every keep-alive connection from the load balancer to end, and those do not end by themselves.
 //
@@ -958,7 +1002,7 @@ function drainAndExit() {
   const started = Date.now();
   const tick = setInterval(() => {
     server.closeIdleConnections();
-    if (inflight <= 0 || Date.now() - started > DRAIN_MS) {
+    if (openSlots() <= 0 || Date.now() - started > DRAIN_MS) {
       clearInterval(tick);
       server.closeAllConnections();
       process.exit(0);
@@ -969,7 +1013,7 @@ for (const sig of ["SIGTERM", "SIGINT"] as const) {
   process.on(sig, () => {
     if (stopping) return;
     stopping = true;
-    console.log(`${new Date().toISOString()} ${sig}: stopping, ${inflight} in work, ${STOP_GRACE_MS} ms before the listener closes`);
+    console.log(`${new Date().toISOString()} ${sig}: stopping, ${openSlots()} in work, ${STOP_GRACE_MS} ms before the listener closes`);
     if (STOP_GRACE_MS > 0) setTimeout(drainAndExit, STOP_GRACE_MS);
     else drainAndExit();
   });

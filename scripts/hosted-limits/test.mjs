@@ -149,5 +149,9 @@ ok("report 2 as sent (20 batches of 20 read_doc full at once): refused, process 
 const recs = new Array(20).fill(0).map((_, i) => callMsg("import_dns_records", { domain: "example.com", records: new Array(15000).fill({}) }, i + 1));
 r = await post("/mcp", recs, good);
 ok("the 882 KB import_dns_records batch: refused, process alive", r.status === 400 && (await rss()) === 200);
+// ── the load is reported, and nothing is left open once the tests are done
+await new Promise((r) => setTimeout(r, 3200));
+const health = await (await fetch(B + "/health")).json();
+ok("/health reports the requests in work, and none is left over", health.ok === true && health.inFlight === 0 && health.maxInFlight > 0, JSON.stringify({ inFlight: health.inFlight, max: health.maxInFlight }));
 console.log(fails ? `\n${fails} FAILED` : "\nall passed");
 process.exit(fails ? 1 : 0);

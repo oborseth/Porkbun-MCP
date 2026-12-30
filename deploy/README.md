@@ -146,6 +146,16 @@ second on 2026-12-29, loses none (505 of 505). Then it stops accepting, finishes
 seconds), and exits; the unit's `TimeoutStopSec` of 95 is the backstop.
 `/health` reports `build`, the deployed commit.
 
+Watching the load: `/health` reports `inFlight` and `maxInFlight` (it stays 200 when a
+process is full, on purpose: with every process full the ALB would have no target), and once
+a minute each process logs `mcp_stats {inFlight, max, callers, oldestMs, clientGone,
+minutesFull, rssMb}`. A leak shows as an `inFlight` floor that only rises and an `oldestMs`
+that only grows. A request whose client left before it was answered is logged with status 0
+and `closed: true`. The requests in work are held as the open responses themselves, and any
+that has finished or been destroyed is dropped before counting, so a missed event cannot
+leave a slot taken (on 2026-12-30 a counter that could drift left both processes refusing
+every signed-in request for about an hour).
+
 Start-up builds the tool lists and checks that validation errors are bounded on
 the installed SDK version; if that check fails the process exits instead of serving.
 
