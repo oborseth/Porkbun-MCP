@@ -701,7 +701,10 @@ const server = http.createServer(async (req, res) => {
       // while it is still answering (see the SIGTERM handler).
       // inFlight is reported, never judged here: a process that is full still answers 200, because with
       // every process full the load balancer would otherwise have no target at all. Watch the number.
-      const load = { inFlight: openSlots(), maxInFlight: MAX_INFLIGHT };
+      // Only to a request that did not come through the load balancer (no X-Forwarded-For: the box
+      // itself, or the balancer's own health check). To the internet the number would say how close a
+      // process is to refusing requests, which is useful to someone trying to fill it.
+      const load = req.headers["x-forwarded-for"] ? {} : { inFlight: openSlots(), maxInFlight: MAX_INFLIGHT };
       if (stopping) return send(res, 503, { ok: false, stopping: true, version: SERVER_VERSION, build: BUILD, ...load });
       return send(res, 200, { ok: true, version: SERVER_VERSION, build: BUILD, ...load });
     }

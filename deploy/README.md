@@ -146,7 +146,8 @@ second on 2026-12-29, loses none (505 of 505). Then it stops accepting, finishes
 seconds), and exits; the unit's `TimeoutStopSec` of 95 is the backstop.
 `/health` reports `build`, the deployed commit.
 
-Watching the load: `/health` reports `inFlight` and `maxInFlight` (it stays 200 when a
+Watching the load: `/health` reports `inFlight` and `maxInFlight` to requests from the box itself, not
+through the load balancer (it stays 200 when a
 process is full, on purpose: with every process full the ALB would have no target), and once
 a minute each process logs `mcp_stats {inFlight, max, callers, oldestMs, clientGone,
 minutesFull, rssMb}`. A leak shows as an `inFlight` floor that only rises and an `oldestMs`

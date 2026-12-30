@@ -152,6 +152,8 @@ ok("the 882 KB import_dns_records batch: refused, process alive", r.status === 4
 // ── the load is reported, and nothing is left open once the tests are done
 await new Promise((r) => setTimeout(r, 3200));
 const health = await (await fetch(B + "/health")).json();
+const outside = await (await fetch(B + "/health", { headers: { "X-Forwarded-For": "203.0.113.9" } })).json();
+ok("/health through the load balancer does not show the load", outside.ok === true && !("inFlight" in outside) && !("maxInFlight" in outside));
 ok("/health reports the requests in work, and none is left over", health.ok === true && health.inFlight === 0 && health.maxInFlight > 0, JSON.stringify({ inFlight: health.inFlight, max: health.maxInFlight }));
 console.log(fails ? `\n${fails} FAILED` : "\nall passed");
 process.exit(fails ? 1 : 0);
