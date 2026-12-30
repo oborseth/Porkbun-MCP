@@ -125,8 +125,19 @@ the request as a whole, not per tool, in `src/http.ts` (see "Limits" there),
   in a list, 1,000 keys in an object, 32 levels deep.
 - A refused call lists its first 10 problems (2,000 characters); a tool result is
   at most `MCP_MAX_RESULT_CHARS` (1,500,000).
-- `MCP_MAX_INFLIGHT` (48) requests worked on at once, `MCP_MAX_INFLIGHT_PER_CALLER`
-  (8) for one connection; above that 429 with Retry-After.
+- Body: no text value over `MCP_MAX_TEXT_CHARS` (32,768) characters, except the
+  file and page content arguments of `deploy_site`, `wordpress_request`,
+  `wordpress_upload_media` and `update_link_in_bio_profile`. URL arguments are
+  refused over 2,048 characters before they are parsed.
+- `MCP_MAX_INFLIGHT` (48) requests WORKED ON at once (body received, answer not
+  yet written): the shared limit, `server_busy`. Requests waiting on their client
+  do not count against it. Open at once in any state: `MCP_MAX_INFLIGHT_PER_CALLER`
+  (8) for one connection (`too_many_open_requests`), `MCP_MAX_INFLIGHT_PER_ADDRESS`
+  (half of `MCP_MAX_INFLIGHT`) for one address (`too_many_from_address`), and
+  `MCP_MAX_OPEN` (8 x `MCP_MAX_INFLIGHT`) in all. Above any of them 429 with
+  Retry-After. `mcp_stats` and `/health` report `inFlight` (worked on) and `open`.
+- A request has `MCP_BODY_MS` (10,000) to send its body (408 `body_timeout`, and
+  the connection is dropped) and `MCP_FLUSH_MS` (30,000) to take its answer.
 - `MCP_MAX_UNAUTH_PER_MIN` (600) requests a minute from one address with no
   credential (cheap: a 401 or the cached tool list), and `MCP_MAX_REFUSED_PER_MIN`
   (30) credentials a minute from one address that the API was asked about and

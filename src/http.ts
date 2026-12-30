@@ -103,6 +103,22 @@ const MAX_RESULT_CHARS = num("MCP_MAX_RESULT_CHARS", 1_500_000);
 /** Requests being worked on at once: all callers, and one caller. Above that: 429. */
 const MAX_INFLIGHT = num("MCP_MAX_INFLIGHT", 48);
 const MAX_INFLIGHT_PER_CALLER = num("MCP_MAX_INFLIGHT_PER_CALLER", 8);
+/**
+ * MAX_INFLIGHT counts only requests this server is WORKING on: body received and checked, answer
+ * not yet written. Up to 2026-12-30 a request counted from the moment its credential passed, so
+ * one that sent its headers and then no body held a place for as long as Node let it wait (30 to
+ * 60 seconds), and 48 such connections spread over a few free keys had every other caller refused
+ * as "busy" for about 230 bytes each. Waiting on the client, to send its body or to read its
+ * answer, is now limited only per caller and per address, and for a short time:
+ *   - requests open from one address, whatever credentials they carry (half the total by default,
+ *     so no single address can use up the server on its own);
+ *   - everything open at once, as a ceiling on memory;
+ *   - time to send the body, and time to take the answer once it is written.
+ */
+const MAX_INFLIGHT_PER_ADDRESS = num("MCP_MAX_INFLIGHT_PER_ADDRESS", Math.max(MAX_INFLIGHT_PER_CALLER, Math.floor(MAX_INFLIGHT / 2)));
+const MAX_OPEN = num("MCP_MAX_OPEN", MAX_INFLIGHT * 8);
+const BODY_MS = num("MCP_BODY_MS", 10_000);
+const FLUSH_MS = num("MCP_FLUSH_MS", 30_000);
 /** Credential checks (/ping) running at once. */
 const MAX_VALIDATING = 16;
 /**
@@ -341,8 +357,12 @@ function bearerFrom(req: http.IncomingMessage): string | null {
   return m ? m[1] : null;
 }
 
-function readJson(req: http.IncomingMessage, max = MAX_BODY): Promise<unknown> {
+function readJson(req: http.IncomingMessage, max = MAX_BODY, deadlineMs = 0): Promise<unknown> {
   return new Promise((resolve, reject) => {
+    // The whole body within the deadline, or "body_timeout": the caller answers 408 and drops the connection.
+    const timer = deadlineMs > 0 ? setTimeout(() => reject(new Error("body_timeout")), deadlineMs) : null;
+    const done = () => { if (timer) clearTimeout(timer); };
+    req.once("end", done).once("error", done).once("close", done);
     // A body that says up front it is too long is refused before any of it is read.
     const declared = Number(req.headers["content-length"] ?? "");
     if (Number.isFinite(declared) && declared > max) {
@@ -606,15 +626,24 @@ const keyToolPerHour = new Counters(3_600_000);
 // instead means the number in work is whatever is actually still open: openSlots() drops any
 // response that has finished or been destroyed before it counts, so a missed event cannot leave a
 // slot taken, whatever the cause.
-const slots = new Map<http.ServerResponse, { caller: string; since: number }>();
-function openSlots(caller?: string): number {
+type Slot = { caller: string; address: string; since: number; working: boolean; endedAt?: number };
+const slots = new Map<http.ServerResponse, Slot>();
+function openSlots(match?: (slot: Slot, res: http.ServerResponse) => boolean): number {
   let n = 0;
+  const now = Date.now();
   for (const [res, slot] of slots) {
-    if (res.destroyed || res.writableFinished || res.socket?.destroyed) slots.delete(res);
-    else if (caller === undefined || slot.caller === caller) n++;
+    if (res.destroyed || res.writableFinished || res.socket?.destroyed) { slots.delete(res); continue; }
+    // An answer that was written but is not being read: the client has FLUSH_MS to take it.
+    if (res.writableEnded) {
+      slot.endedAt ??= now;
+      if (now - slot.endedAt > FLUSH_MS) { res.destroy(); slots.delete(res); continue; }
+    }
+    if (!match || match(slot, res)) n++;
   }
   return n;
 }
+/** Requests being worked on: the number MAX_INFLIGHT is about. */
+const workingSlots = () => openSlots((slot, res) => slot.working && !res.writableEnded);
 // Set by SIGTERM/SIGINT (see the end of this file).
 let stopping = false;
 let draining = false;
@@ -749,7 +778,7 @@ const server = http.createServer(async (req, res) => {
       // Only to a request that did not come through the load balancer (no X-Forwarded-For: the box
       // itself, or the balancer's own health check). To the internet the number would say how close a
       // process is to refusing requests, which is useful to someone trying to fill it.
-      const load = req.headers["x-forwarded-for"] ? {} : { inFlight: openSlots(), maxInFlight: MAX_INFLIGHT };
+      const load = req.headers["x-forwarded-for"] ? {} : { inFlight: workingSlots(), maxInFlight: MAX_INFLIGHT, open: openSlots() };
       if (stopping) return send(res, 503, { ok: false, stopping: true, version: SERVER_VERSION, build: BUILD, ...load });
       return send(res, 200, { ok: true, version: SERVER_VERSION, build: BUILD, ...load });
     }
@@ -862,14 +891,20 @@ const server = http.createServer(async (req, res) => {
       clientGone++;
       return;
     }
-    const mine = openSlots(caller);
-    if (openSlots() >= MAX_INFLIGHT || mine >= MAX_INFLIGHT_PER_CALLER) {
-      ev.reason = mine >= MAX_INFLIGHT_PER_CALLER ? "too_many_open_requests" : "server_busy";
-      return tooMany(res, mine >= MAX_INFLIGHT_PER_CALLER
-        ? `This connection already has ${MAX_INFLIGHT_PER_CALLER} requests open. Wait for one to finish.`
-        : "The connector is busy. Try again in a moment.");
+    const mine = openSlots((s) => s.caller === caller);
+    if (mine >= MAX_INFLIGHT_PER_CALLER) {
+      ev.reason = "too_many_open_requests";
+      return tooMany(res, `This connection already has ${MAX_INFLIGHT_PER_CALLER} requests open. Wait for one to finish.`);
     }
-    slots.set(res, { caller, since: Date.now() });
+    if (openSlots((s) => s.address === address) >= MAX_INFLIGHT_PER_ADDRESS) {
+      ev.reason = "too_many_from_address";
+      return tooMany(res, `This address already has ${MAX_INFLIGHT_PER_ADDRESS} requests open. Wait for one to finish.`);
+    }
+    if (openSlots() >= MAX_OPEN) {
+      ev.reason = "server_busy";
+      return tooMany(res, "The connector is busy. Try again in a moment.");
+    }
+    slots.set(res, { caller, address, since: Date.now(), working: false });
     // Whatever is being done for this request stops when its client goes away.
     const gone = new AbortController();
     res.once("close", () => {
@@ -878,9 +913,14 @@ const server = http.createServer(async (req, res) => {
     });
 
     try {
-      body = await readJson(req);
+      body = await readJson(req, MAX_BODY, BODY_MS);
     } catch (e) {
       ev.reason = (e as Error).message;
+      if (ev.reason === "body_timeout") {
+        // The rest of the body may never come: answer, then drop the connection.
+        res.once("finish", () => req.socket.destroy());
+        return send(res, 408, { error: "request_timeout", error_description: `The request body did not arrive within ${BODY_MS / 1000} seconds.` }, { Connection: "close" });
+      }
       return send(res, (e as Error).message === "too_large" ? 413 : 400, { error: (e as Error).message });
     }
     const wrapped = Array.isArray(body);
@@ -940,6 +980,14 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, rpcToolError(call.id, `${name} can be called ${KEY_TOOL_LIMITS[name]} times an hour on one connection, and this connection has used them. Try again later, or create the key at https://porkbun.com/account/api.`, wrapped));
       }
     }
+
+    // From here the request is work: a server is built and the API is asked. This is the shared limit.
+    if (workingSlots() >= MAX_INFLIGHT) {
+      ev.reason = "server_busy";
+      return tooMany(res, "The connector is busy. Try again in a moment.");
+    }
+    const slot = slots.get(res);
+    if (slot) slot.working = true;
 
     // Keep a copy of the JSON response (capped) to read tool outcomes, error
     // codes and transport rejections from. Only summarised, never logged.
@@ -1019,7 +1067,8 @@ buildToolLists().then(() => {
 let minutesFull = 0;
 setInterval(() => {
   const now = Date.now();
-  const inFlight = openSlots();
+  const open = openSlots();
+  const inFlight = workingSlots();
   let oldest = 0;
   const callers = new Set<string>();
   for (const slot of slots.values()) {
@@ -1027,7 +1076,7 @@ setInterval(() => {
     if (now - slot.since > oldest) oldest = now - slot.since;
   }
   if (inFlight >= MAX_INFLIGHT) minutesFull++;
-  console.log(`mcp_stats ${JSON.stringify({ t: new Date(now).toISOString(), inFlight, max: MAX_INFLIGHT, callers: callers.size, oldestMs: oldest, clientGone, minutesFull, rssMb: Math.round(process.memoryUsage().rss / 1048576) })}`);
+  console.log(`mcp_stats ${JSON.stringify({ t: new Date(now).toISOString(), inFlight, max: MAX_INFLIGHT, open, callers: callers.size, oldestMs: oldest, clientGone, minutesFull, rssMb: Math.round(process.memoryUsage().rss / 1048576) })}`);
   clientGone = 0;
 }, 60_000).unref();
 

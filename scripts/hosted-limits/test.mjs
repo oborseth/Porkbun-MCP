@@ -78,11 +78,40 @@ const many = await Promise.all(new Array(30).fill(0).map(() => post("/mcp", call
 const s200 = many.filter((x) => x.status === 200).length, s429 = many.filter((x) => x.status === 429).length;
 ok("30 slow calls open at once from one caller: 8 served, the rest 429", s200 === 8 && s429 === 22, `${s200} x 200, ${s429} x 429`);
 ok("... and the 429 carries Retry-After", many.find((x) => x.status === 429)?.headers.get("retry-after") === "2");
-const callers = new Array(7).fill(0).map((_, c) => ({ "X-API-Key": "pk1_good_caller" + c + "aaa", "X-Secret-API-Key": "sk1_good_aaaaaaaa" }));
+// each caller from its own address (the last X-Forwarded-For entry, as the load balancer sets it)
+const callers = new Array(7).fill(0).map((_, c) => ({ "X-API-Key": "pk1_good_caller" + c + "aaa", "X-Secret-API-Key": "sk1_good_aaaaaaaa", "X-Forwarded-For": "198.51.100." + (c + 1) }));
 for (const h of callers) await post("/mcp", callMsg("list_doc_topics", {}), h);   // validate each first
 const wide = await Promise.all(callers.flatMap((h) => new Array(8).fill(0).map(() => post("/mcp", callMsg("mock_call", { path: "slow" }), h))));
 const w200 = wide.filter((x) => x.status === 200).length;
 ok("7 callers x 8 open requests (56): 48 served in total, the rest 429", w200 === 48 && wide.length - w200 === 8, `${w200} x 200, ${wide.length - w200} x 429`);
+// one address, many keys: it gets half the server and no more
+const oneAddr = new Array(5).fill(0).map((_, c) => ({ "X-API-Key": "pk1_good_sameaddr" + c + "a", "X-Secret-API-Key": "sk1_good_aaaaaaaa", "X-Forwarded-For": "198.51.100.77" }));
+for (const h of oneAddr) await post("/mcp", callMsg("list_doc_topics", {}), h);
+const same = await Promise.all(oneAddr.flatMap((h) => new Array(8).fill(0).map(() => post("/mcp", callMsg("mock_call", { path: "slow" }), h))));
+const a200 = same.filter((x) => x.status === 200).length;
+ok("5 keys x 8 open requests from ONE address (40): 24 served, the rest 429", a200 === 24 && same.length - a200 === 16, `${a200} x 200, ${same.length - a200} x 429`);
+// requests that send headers and never a body (about 230 bytes each): 12 keys x 8 from 4 addresses
+{
+  const net = await import("node:net");
+  const socks = [];
+  const hold = (c) => ({ "X-API-Key": "pk1_good_holder" + String(c).padStart(2, "0") + "a", "X-Secret-API-Key": "sk1_good_aaaaaaaa", "X-Forwarded-For": "203.0.113." + (1 + (c % 4)) });
+  for (let c = 0; c < 12; c++) await post("/mcp", callMsg("list_doc_topics", {}), hold(c));
+  for (let c = 0; c < 12; c++) for (let i = 0; i < 8; i++) {
+    const h = hold(c), sock = net.connect(8787, "127.0.0.1"); socks.push(sock); sock.on("error", () => {}); sock.resume();
+    sock.write(`POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nX-API-Key: ${h["X-API-Key"]}\r\nX-Secret-API-Key: sk1_good_aaaaaaaa\r\nX-Forwarded-For: ${h["X-Forwarded-For"]}\r\nContent-Length: 100\r\n\r\n`);
+  }
+  await new Promise((res) => setTimeout(res, 800));
+  r = await post("/mcp", callMsg("list_domains", {}), good);
+  ok("96 requests that never send a body do not make the server busy for others", r.status === 200 && !r.json?.result?.isError, `HTTP ${r.status}`);
+  r = await post("/mcp", callMsg("list_domains", {}), hold(0));
+  ok("... and the caller holding them is told it has too many open", r.status === 429);
+  let closed = 0; for (const sock of socks) sock.on("close", () => closed++);
+  await new Promise((res) => setTimeout(res, 3800));
+  ok("... and each is dropped when its body has not arrived in time", closed === socks.length, `${closed} of ${socks.length} closed`);
+  for (const sock of socks) sock.destroy();
+  r = await post("/mcp", callMsg("list_domains", {}), hold(0));
+  ok("... after which that caller is served again", r.status === 200);
+}
 r = await post("/mcp", callMsg("list_doc_topics", {}), good);
 ok("... and the slots come back when the requests finish", r.status === 200);
 let st = await stats();
