@@ -1,4 +1,12 @@
 import { z, type ZodRawShape } from "zod";
+
+/**
+ * A URL argument. The length is checked FIRST and the check stops there (`abort`): without it zod
+ * reports the length and still hands the text to `new URL()`, and Node 22 takes time that grows
+ * with the square of the length to parse some host names (bug bounty HS 3557815345). Use this for
+ * every URL argument; never `z.string().url()`.
+ */
+const urlText = () => z.string().max(2048, { abort: true }).url();
 import { randomUUID, randomBytes, createHash } from "node:crypto";
 import { call, callPublic, callWithPayment, fetchDoc, type PorkbunConfig, type PaymentRequired, PorkbunApiError } from "./api.js";
 import { signX402Payment, x402WalletConfigured } from "./x402.js";
@@ -1664,9 +1672,7 @@ const create_url_forward: Tool = {
     "Add a URL forwarding rule for a domain. Forwards a subdomain (or apex if `subdomain` is empty/omitted) to an arbitrary destination URL. Useful for redirects without setting up a web server. Free.",
   inputSchema: {
     domain: z.string().min(3).describe("Domain to add the forward to, e.g. `example.com`"),
-    location: z
-      .string()
-      .url()
+    location: urlText()
       .describe("Destination URL to forward visitors to, e.g. `https://newsite.example.com`"),
     type: z
       .enum(["permanent", "temporary", "masked"])
@@ -1949,7 +1955,7 @@ const contactShape = {
   phone: z.string().describe("National phone number, digits only. Required."),
   phoneCountryCode: z.string().describe("Numeric international calling code, e.g. `1`, `44`. Required."),
   fax: z.string().optional(),
-  email: z.string().email().describe("Contact email. Required."),
+  email: z.string().max(254, { abort: true }).email().describe("Contact email. Required."),
 };
 const contactObject = z.object(contactShape);
 
@@ -2450,9 +2456,7 @@ const create_webhook: Tool = {
   description:
     "Register a webhook endpoint. Porkbun will POST a signed JSON payload to `url` whenever a subscribed event occurs. Returns the new endpoint including its `secret` — store it securely; it's used to verify the `X-Porkbun-Signature` header (HMAC-SHA256 over `{timestamp}.{rawBody}`). `url` must be a publicly reachable HTTPS endpoint: `https://` on port 443, no credentials embedded in the URL, and a hostname that resolves to a public internet address. Private, loopback (including tricks like `127.0.0.1.sslip.io`), link-local, CGNAT and reserved addresses are rejected with `INVALID_WEBHOOK_URL` — do not try to point this at localhost or an internal host. For local development use a public HTTPS tunnel (ngrok, Cloudflare Tunnel) or a sandbox key with sandbox_trigger_webhook. A hostname that does not resolve yet is accepted so you can register before the receiver is deployed, but the rules are re-checked before every delivery. Omit `events` (or pass `['*']`) to subscribe to all event types; you can also pass prefix wildcards like `dns.*`.",
   inputSchema: {
-    url: z
-      .string()
-      .url()
+    url: urlText()
       .describe(
         "Publicly reachable HTTPS URL Porkbun will POST event payloads to. Port 443 only; the hostname must resolve to a public internet address (private/loopback/reserved targets are rejected)."
       ),
@@ -2479,7 +2483,7 @@ const update_webhook: Tool = {
     "Update a webhook endpoint. Only the supplied fields change. Set `status` to `DISABLED` to pause deliveries or `ACTIVE` to resume (resuming also clears the consecutive-failure counter). A replacement `url` must satisfy the same public-HTTPS rules as create_webhook. Idempotent. Calls the Porkbun Webhooks API (https://porkbun.com/llms/webhooks). On a connection with limited access (\"Manage, but no purchases\") this works only on webhooks that connection created; for any other it returns INSUFFICIENT_SCOPE (`requiredScope: \"full\"`) and nothing is changed. Do not retry: tell the user they can do it at https://porkbun.com/account/api, or reconnect with Full access.",
   inputSchema: {
     id: z.number().int().positive().describe("The webhook endpoint id."),
-    url: z.string().url().optional().describe("New HTTPS URL. Same rules as create_webhook: port 443, publicly resolvable hostname, no embedded credentials."),
+    url: urlText().optional().describe("New HTTPS URL. Same rules as create_webhook: port 443, publicly resolvable hostname, no embedded credentials."),
     events: z.array(z.string()).optional().describe("Replacement event subscription list (or `['*']` for all)."),
     status: z.enum(["ACTIVE", "DISABLED"]).optional().describe("Enable or pause the endpoint."),
     dry_run: z.boolean().optional().describe("If true, validate only \u2014 returns wouldSucceed and changes nothing."),
@@ -3420,7 +3424,7 @@ const register_ans_agent: Tool = {
     "Returns agentId and `agentStatus: PENDING_VALIDATION` (`status` is the SUCCESS/ERROR envelope), with `dnsResults` (records published for you when the domain is on Porkbun nameservers in this account; any with published=false must be added at the user's DNS host). Then call advance_ans_agent until `agentStatus` is ACTIVE. " +
     "Fill `capabilities` with what the agent really does: it is what people search the directory by. Errors: ANS_SERVER_CERT_UNREACHABLE (endpoint not serving HTTPS yet), ANS_SERVER_CERT_INVALID, ANS_ALREADY_REGISTERED (register a higher version).",
   inputSchema: {
-    endpoint_url: z.string().url().describe("The https:// URL the agent listens on, e.g. https://myagent.example.com/mcp. Its host is the agent host."),
+    endpoint_url: urlText().describe("The https:// URL the agent listens on, e.g. https://myagent.example.com/mcp. Its host is the agent host."),
     identity_csr_pem: z.string().min(1).describe("PEM CSR for the agent identity, made by the user (see description)."),
     version: z.string().regex(/^\d+\.\d+\.\d+$/).optional().describe("MAJOR.MINOR.PATCH, default 1.0.0. Must match the version in the CSR's ans:// URI."),
     protocol: z.enum(["MCP", "A2A", "HTTP-API"]).optional().describe("Guessed from the path when omitted (/mcp -> MCP, agent-card.json or /a2a -> A2A)."),
@@ -3428,7 +3432,7 @@ const register_ans_agent: Tool = {
     description: z.string().max(1000).optional(),
     capabilities: z.array(z.object({ name: z.string().min(1), tags: z.array(z.string().max(20)).max(5).optional() })).optional()
       .describe("What the agent can do, e.g. [{name:\"domain_search\", tags:[\"domains\",\"search\"]}]."),
-    metadata_url: z.string().url().optional().describe("Capability card URL, if the agent has one."),
+    metadata_url: urlText().optional().describe("Capability card URL, if the agent has one."),
     agent_host: z.string().optional().describe("Override the host taken from endpoint_url. The user must control its DNS."),
     server_certificate_pem: z.string().optional().describe("Full chain (leaf first). Usually omit: the chain the endpoint serves is used."),
     dry_run: z.boolean().optional().describe("Check the request without registering anything or writing DNS."),

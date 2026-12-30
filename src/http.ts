@@ -85,6 +85,19 @@ const MAX_NODES = 10_000;
 const MAX_ARRAY = 1_000;
 const MAX_KEYS = 1_000;
 const MAX_DEPTH = 32;
+/**
+ * Characters in one text value. The limits above count values; this one bounds each of them,
+ * because work on a single long text (parsing it as a URL, matching it against a pattern) can
+ * hold the one thread for a minute (bug bounty HS 3557815345). Only the arguments listed in
+ * LONG_TEXT carry files or page content and may be longer, up to the body limit.
+ */
+const MAX_TEXT = num("MCP_MAX_TEXT_CHARS", 32_768);
+const LONG_TEXT: Record<string, string[]> = {
+  deploy_site: ["text", "content"],
+  wordpress_request: ["body"],
+  wordpress_upload_media: ["data"],
+  update_link_in_bio_profile: ["avatar"],
+};
 /** Characters of text one tool result may carry. The full API reference is about 0.6 MB. */
 const MAX_RESULT_CHARS = num("MCP_MAX_RESULT_CHARS", 1_500_000);
 /** Requests being worked on at once: all callers, and one caller. Above that: 429. */
@@ -507,6 +520,38 @@ function shapeProblem(body: unknown): string | null {
   return null;
 }
 
+/** Null when no text value is over MAX_TEXT. Run after shapeProblem, which bounds the walk. */
+function textProblem(msgs: unknown[]): string | null {
+  for (const m of msgs) {
+    const p = (m as RpcMessage | null)?.params;
+    const tool = (m as RpcMessage | null)?.method === "tools/call" && typeof p?.name === "string" && Object.hasOwn(LONG_TEXT, p.name) ? LONG_TEXT[p.name] : null;
+    const stack: unknown[] = [m];
+    while (stack.length) {
+      const v = stack.pop();
+      if (typeof v === "string") { if (v.length > MAX_TEXT) return `a text value of ${v.length} characters (the limit is ${MAX_TEXT})`; continue; }
+      if (v === null || typeof v !== "object") continue;
+      if (Array.isArray(v)) { for (let i = 0; i < v.length; i++) stack.push(v[i]); continue; }
+      // The long-text allowance is by argument name, inside this tool's arguments only.
+      const args = tool && v === p ? (p as { arguments?: unknown }).arguments : undefined;
+      for (const k in v as Record<string, unknown>) {
+        const child = (v as Record<string, unknown>)[k];
+        if (args !== undefined && child === args) { pushArgs(args, tool!, stack); continue; }
+        stack.push(child);
+      }
+    }
+  }
+  return null;
+}
+function pushArgs(v: unknown, long: string[], stack: unknown[]): void {
+  const walk: unknown[] = [v];
+  while (walk.length) {
+    const x = walk.pop();
+    if (x === null || typeof x !== "object") { stack.push(x); continue; }
+    if (Array.isArray(x)) { for (let i = 0; i < x.length; i++) walk.push(x[i]); continue; }
+    for (const k in x as Record<string, unknown>) if (!long.includes(k)) walk.push((x as Record<string, unknown>)[k]);
+  }
+}
+
 type RpcMessage = { jsonrpc?: unknown; id?: unknown; method?: unknown; params?: { name?: unknown } };
 const isCall = (m: unknown) => !!m && typeof m === "object" && ((m as RpcMessage).method === "tools/call" || (m as RpcMessage).method === "tools/list");
 const validId = (id: unknown): id is string | number => (typeof id === "string" && id.length <= 200) || (typeof id === "number" && Number.isFinite(id));
@@ -863,7 +908,7 @@ const server = http.createServer(async (req, res) => {
       ev.reason = "invalid_id";
       return send(res, 400, { error: "invalid_id", error_description: "The JSON-RPC id must be a number, or a string of at most 200 characters." });
     }
-    const shape = shapeProblem(body);
+    const shape = shapeProblem(body) ?? textProblem(msgs);
     if (shape) {
       ev.reason = "body_too_complex";
       const text = `The request was refused because it holds ${shape}. Send less in one call: fewer items in a list, or several smaller calls.`;

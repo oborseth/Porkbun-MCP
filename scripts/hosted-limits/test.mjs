@@ -49,6 +49,30 @@ let deep = "0"; for (let i = 0; i < 5000; i++) deep = "[" + deep + "]";
 r = await post("/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_doc","arguments":{"topic":${deep}}}}`, good, true);
 ok("5,000 levels of nesting: refused with a short error", r.status === 200 && r.json?.result?.isError && /nested/.test(toolText(r)));
 
+// ── report 3: one long text value (HS 3557815345). Node 22 parses a host name made of combining
+// accents in time that grows with the square of its length, and the process is one thread.
+const accents = "https://a" + "\u0301".repeat(60000) + "\u0323".repeat(60000) + ".com/";
+for (const [tool, args] of [["create_webhook", { url: accents }], ["update_webhook", { id: "1", url: accents }], ["create_url_forward", { domain: "example.com", location: accents }], ["register_ans_agent", { endpoint_url: accents, identity_csr_pem: "x", metadata_url: accents }]]) {
+  r = await post("/mcp", callMsg(tool, args), good);
+  ok(`${tool}: a 240 KB accented URL is refused at once`, r.status === 200 && r.json?.result?.isError && r.ms < 300 && r.text.length < 1500, `${r.ms} ms`);
+}
+// under the general limit, so only the URL argument's own limit stops it before the parser runs
+const shortAccents = "https://a" + "\u0301".repeat(7000) + "\u0323".repeat(7000) + ".com/";
+r = await post("/mcp", callMsg("create_webhook", { url: shortAccents, events: 1 }), good);
+ok("a 14,000 character accented URL never reaches the URL parser", r.status === 200 && r.json?.result?.isError && r.ms < 60, `${r.ms} ms`);
+r = await post("/mcp", callMsg("update_contact", { email: "a".repeat(20000) + "@" + "b".repeat(9000) }), good);
+ok("an overlong email is refused at once", r.status === 200 && r.json?.result?.isError && r.ms < 100, `${r.ms} ms`);
+r = await post("/mcp", callMsg("list_dns_records", { domain: "a".repeat(40000) }), good);
+ok("40,000 characters in an ordinary argument: refused, and the error says which limit", r.status === 200 && r.json?.result?.isError && /characters/.test(toolText(r)) && r.text.length < 1000, toolText(r).slice(0, 90));
+r = await post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "x".repeat(40000), arguments: {} } }, good);
+ok("40,000 characters as the tool name: refused", r.status === 200 && r.json?.result?.isError && r.text.length < 1000);
+r = await post("/mcp", callMsg("deploy_site", { domain: "example.com", files: [{ path: "index.html", text: "<p>" + "x".repeat(200000) + "</p>" }] }), good);
+ok("a 200 KB page in deploy_site is still accepted", r.status === 200 && !/characters/.test(toolText(r)), toolText(r).slice(0, 70).replace(/\s+/g, " "));
+r = await post("/mcp", callMsg("wordpress_request", { domain: "example.com", method: "POST", path: "/wp/v2/posts", body: { content: "y".repeat(200000) } }), good);
+ok("a 200 KB post body in wordpress_request is still accepted", r.status === 200 && !/characters/.test(toolText(r)), toolText(r).slice(0, 70).replace(/\s+/g, " "));
+r = await post("/mcp", callMsg("deploy_site", { domain: "a".repeat(40000), files: [] }), good);
+ok("... but the long-text allowance covers only the file fields", r.status === 200 && r.json?.result?.isError && /characters/.test(toolText(r)));
+
 // ── report 2: big replies and open requests
 const many = await Promise.all(new Array(30).fill(0).map(() => post("/mcp", callMsg("mock_call", { path: "slow" }), good)));
 const s200 = many.filter((x) => x.status === 200).length, s429 = many.filter((x) => x.status === 429).length;
