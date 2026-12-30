@@ -115,6 +115,30 @@ function boundValidation(server: McpServer): void {
  * (index.ts, credentials from the environment) and the hosted connector
  * (http.ts, a fresh server per request bound to that request's bearer token).
  */
+/**
+ * A result as text. Indented for reading, except where indenting could cost more than the result:
+ * two spaces per level per line means a deeply nested answer grows with its depth (a 400 KB answer
+ * nested 500 deep printed as 200 MB, before the size limit below ever saw it). So with a limit set
+ * (the hosted connector) the compact form is measured first, and only a result that is small and
+ * shallow is indented.
+ */
+const PRETTY_MAX_CHARS = 200_000;
+const PRETTY_MAX_DEPTH = 12;
+function resultText(result: unknown, maxChars?: number): string {
+  if (!maxChars) return JSON.stringify(result, null, 2);
+  const compact = JSON.stringify(result) ?? "null";
+  if (compact.length > maxChars || compact.length > PRETTY_MAX_CHARS) return compact;
+  // Depth, without recursion.
+  const stack: { v: unknown; d: number }[] = [{ v: result, d: 0 }];
+  while (stack.length) {
+    const { v, d } = stack.pop()!;
+    if (v === null || typeof v !== "object") continue;
+    if (d >= PRETTY_MAX_DEPTH) return compact;
+    for (const k in v as Record<string, unknown>) stack.push({ v: (v as Record<string, unknown>)[k], d: d + 1 });
+  }
+  return JSON.stringify(result, null, 2);
+}
+
 export function buildServer(getConfig: () => PorkbunConfig, opts: BuildOptions = {}): McpServer {
   const server = new McpServer(
     { name: SERVER_NAME, version: SERVER_VERSION },
@@ -142,10 +166,11 @@ export function buildServer(getConfig: () => PorkbunConfig, opts: BuildOptions =
         try {
           const raw = await tool.handler(getConfig(), args as Record<string, unknown>);
           const result = opts.transformResult ? opts.transformResult(tool.name, raw) : raw;
-          const content = tool.toContent ? tool.toContent(result) : [{ type: "text" as const, text: JSON.stringify(result, null, 2) }];
+          const content = tool.toContent ? tool.toContent(result) : [{ type: "text" as const, text: resultText(result, opts.maxResultChars) }];
           if (opts.maxResultChars) {
             let size = 0;
-            for (const c of content as { text?: string; data?: string }[]) size += (c.text?.length ?? 0) + (c.data?.length ?? 0);
+            for (const c of content as { text?: string; data?: string; resource?: { text?: string; blob?: string } }[])
+              size += (c.text?.length ?? 0) + (c.data?.length ?? 0) + (c.resource?.text?.length ?? 0) + (c.resource?.blob?.length ?? 0);
             if (size > opts.maxResultChars)
               return { isError: true, content: [{ type: "text", text: `The result of ${tool.name} is too large to return here (${size} characters; the limit is ${opts.maxResultChars}). Ask for less: a filter, a smaller page, fewer items, or one file at a time.` }] };
           }

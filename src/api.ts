@@ -35,6 +35,8 @@ export interface PorkbunConfig {
    * limits per caller there: every hosted user shares the connector's address.
    */
   callerId?: string;
+  /** Hosted connector: a lower limit on the size of one API answer than LIMITS.api (many callers, one process). */
+  maxApiBytes?: number;
 }
 
 // ── Bounded upstream requests ────────────────────────────────────────────────
@@ -58,16 +60,40 @@ export const LIMITS = {
   api: { timeoutMs: 120_000, maxBytes: 16 * 1024 * 1024 },
 } as const;
 
+/**
+ * Tool arguments become path segments (a record id, a host, an agent id). Each is percent-encoded,
+ * which leaves "." and ".." as they are, and fetch then resolves them: `/dns/delete/example.com/..`
+ * went out as `/dns/delete/`. Segments could only be removed, never added, so no other endpoint was
+ * reachable, but a request must be the one the tool describes. Empty segments are refused the same way.
+ */
+export function assertPlainPath(path: string): void {
+  // No endpoint takes a path and query anywhere near this long, and building and parsing a
+  // megabyte of percent-encoded text is time on the one thread.
+  if (path.length > 8192) throw new Error("The arguments of this call are too long to send. Nothing was sent.");
+  const q = path.indexOf("?");
+  const segments = (q < 0 ? path : path.slice(0, q)).replace(/^\//, "").split("/");
+  for (const seg of segments) {
+    if (seg === "" || seg === "." || seg === ".." || /^(\.|%2e){1,2}$/i.test(seg))
+      throw new Error('An id, name or host in this call is empty, "." or "..", which cannot be right. Nothing was sent.');
+  }
+}
+
 export async function boundedFetch(url: string, init: RequestInit, limits: FetchLimits): Promise<{ res: Response; text: string }> {
   const timeout = AbortSignal.timeout(limits.timeoutMs);
   const signal = limits.signal ? AbortSignal.any([timeout, limits.signal]) : timeout;
   let res: Response;
   try {
-    res = await fetch(url, { ...init, signal });
+    // Redirects are never followed: the API does not send any, and following one would carry the
+    // caller's key pair (headers and body) to wherever it pointed.
+    res = await fetch(url, { redirect: "manual", ...init, signal });
   } catch (err) {
     if (timeout.aborted) throw new Error(`Porkbun did not answer within ${Math.round(limits.timeoutMs / 1000)} seconds. Nothing is known about the result: check before retrying a change.`);
     if (limits.signal?.aborted) throw new Error("The request was cancelled.");
     throw err;
+  }
+  if (res.status >= 300 && res.status < 400 && init.redirect === undefined) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`Porkbun answered with a redirect (HTTP ${res.status}), which is not followed. Nothing was done.`);
   }
   const declared = Number(res.headers.get("content-length") ?? "");
   if (Number.isFinite(declared) && declared > limits.maxBytes) {
@@ -136,6 +162,7 @@ export async function fetchDoc(config: PorkbunConfig, path: string): Promise<str
   const job = (async () => {
     const { res, text } = await boundedFetch(url, {
       method: "GET",
+      redirect: "follow",   // public pages, no credentials sent
       headers: { "User-Agent": config.userAgent, Accept: "text/markdown, text/plain, */*" },
     }, LIMITS.docs);
     if (!res.ok) {
@@ -158,6 +185,7 @@ export async function fetchDoc(config: PorkbunConfig, path: string): Promise<str
  * agentic onboarding like minting a sandbox key via /apikey/request.
  */
 export async function callPublic<T = unknown>(config: PorkbunConfig, path: string, body: Record<string, unknown> = {}): Promise<T> {
+  assertPlainPath(path);
   const url = `${config.baseUrl}${path.startsWith("/") ? path : `/${path}`}`;
   const headers: Record<string, string> = { "User-Agent": config.userAgent, Accept: "application/json", "Content-Type": "application/json" };
   if (config.callerId) headers["X-Porkbun-Connector-Caller"] = config.callerId;
@@ -235,6 +263,7 @@ export async function callWithPayment<T = unknown>(
   }
 
   const method = opts.method ?? "POST";
+  assertPlainPath(path);
   const url = `${config.baseUrl}${path.startsWith("/") ? path : `/${path}`}`;
 
   const headers: Record<string, string> = {
@@ -271,7 +300,7 @@ export async function callWithPayment<T = unknown>(
   if (config.viaConnector) headers["X-Porkbun-Connector"] = "1";
   Object.assign(headers, opts.headers ?? {});
 
-  const { res, text } = await boundedFetch(url, { method, headers, body }, { ...LIMITS.api, signal: config.signal });
+  const { res, text } = await boundedFetch(url, { method, headers, body }, { ...LIMITS.api, maxBytes: Math.min(LIMITS.api.maxBytes, config.maxApiBytes ?? LIMITS.api.maxBytes), signal: config.signal });
 
   let parsed: unknown;
   try {

@@ -171,7 +171,10 @@ const BUILD = (() => {
   }
 })();
 
-const baseConfig: PorkbunConfig = { ...loadConfig(), apiKey: "", secretApiKey: "" };
+// One API answer: nothing over MAX_RESULT_CHARS is passed on anyway, and each answer in work is held
+// several times over (bytes, text, parsed, printed), for up to MAX_INFLIGHT callers at once.
+const MAX_API_BYTES = num("MCP_MAX_API_BYTES", 6 * 1024 * 1024);
+const baseConfig: PorkbunConfig = { ...loadConfig(), apiKey: "", secretApiKey: "", maxApiBytes: MAX_API_BYTES };
 
 // ── Token validation ─────────────────────────────────────────────────────────
 
@@ -203,6 +206,7 @@ async function tokenIsValid(token: string): Promise<{ ok: boolean; conn: string 
         "User-Agent": `${baseConfig.userAgent} (hosted)`,
       },
       body: "{}",
+      redirect: "error",
       signal: AbortSignal.timeout(5000),
     });
     const data = (await res.json().catch(() => ({}))) as { status?: string; credentialsValid?: boolean; connectionId?: string };
@@ -292,6 +296,7 @@ async function keyPairIsValid(k: KeyPair): Promise<{ ok: boolean; conn: string |
         "User-Agent": `${baseConfig.userAgent} (hosted)`,
       },
       body: "{}",
+      redirect: "error",
       signal: AbortSignal.timeout(5000),
     });
     const data = (await res.json().catch(() => ({}))) as { status?: string; credentialsValid?: boolean; connectionId?: string };

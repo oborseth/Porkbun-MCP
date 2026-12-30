@@ -73,6 +73,22 @@ ok("a 200 KB post body in wordpress_request is still accepted", r.status === 200
 r = await post("/mcp", callMsg("deploy_site", { domain: "a".repeat(40000), files: [] }), good);
 ok("... but the long-text allowance covers only the file fields", r.status === 200 && r.json?.result?.isError && /characters/.test(toolText(r)));
 
+// ── found in review 2026-12-30
+for (const [tool, args] of [["delete_dns_record", { domain: "example.com", record_id: ".." }], ["delete_dns_record", { domain: "example.com", record_id: "." }]]) {
+  r = await post("/mcp", callMsg(tool, args), good);
+  ok(`${tool} ${JSON.stringify(Object.values(args).pop())}: refused, nothing sent`, r.status === 200 && r.json?.result?.isError && /Nothing was sent/.test(toolText(r)), toolText(r).slice(0, 60));
+}
+r = await post("/mcp", callMsg("delete_dns_record", { domain: "example.com", record_id: "12345" }), good);
+ok("an ordinary id still goes through", r.status === 200 && !/Nothing was sent/.test(toolText(r)), toolText(r).slice(0, 70).replace(/\s+/g, " "));
+r = await post("/mcp", callMsg("list_domains", { tlds: new Array(1000).fill("%".repeat(900)) }), good);
+ok("list_domains with 900 KB of filters: refused before a query string is built", r.status === 200 && r.json?.result?.isError && r.ms < 60, `${r.ms} ms`);
+r = await post("/mcp", callMsg("list_domains", { tlds: ["com", "io"], name_contains: "shop" }), good);
+ok("list_domains with ordinary filters still works", r.status === 200 && !r.json?.result?.isError && /tlds/.test(toolText(r)), toolText(r).slice(0, 90).replace(/\s+/g, " "));
+r = await post("/mcp", callMsg("mock_call", { path: "deep" }), good);
+ok("a 300 KB answer nested 400 deep is returned compact, not indented to 100 MB", r.status === 200 && r.text.length < 700000, `${r.text.length} bytes, ${r.ms} ms`);
+r = await post("/mcp", callMsg("mock_call", { path: "redirect" }), good);
+ok("a redirect from the API is not followed", r.status === 200 && r.json?.result?.isError && /redirect/.test(toolText(r)) && !(await stats()).redirected, toolText(r).slice(0, 70));
+
 // ── report 2: big replies and open requests
 const many = await Promise.all(new Array(30).fill(0).map(() => post("/mcp", callMsg("mock_call", { path: "slow" }), good)));
 const s200 = many.filter((x) => x.status === 200).length, s429 = many.filter((x) => x.status === 429).length;

@@ -136,6 +136,8 @@ the request as a whole, not per tool, in `src/http.ts` (see "Limits" there),
   (half of `MCP_MAX_INFLIGHT`) for one address (`too_many_from_address`), and
   `MCP_MAX_OPEN` (8 x `MCP_MAX_INFLIGHT`) in all. Above any of them 429 with
   Retry-After. `mcp_stats` and `/health` report `inFlight` (worked on) and `open`.
+- One API answer is at most `MCP_MAX_API_BYTES` (6 MiB) here; redirects from the
+  API are never followed; a result is indented only when it is small and shallow.
 - A request has `MCP_BODY_MS` (10,000) to send its body (408 `body_timeout`, and
   the connection is dropped) and `MCP_FLUSH_MS` (30,000) to take its answer.
 - `MCP_MAX_UNAUTH_PER_MIN` (600) requests a minute from one address with no
