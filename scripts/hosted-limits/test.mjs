@@ -89,6 +89,23 @@ ok("a 300 KB answer nested 400 deep is returned compact, not indented to 100 MB"
 r = await post("/mcp", callMsg("mock_call", { path: "redirect" }), good);
 ok("a redirect from the API is not followed", r.status === 200 && r.json?.result?.isError && /redirect/.test(toolText(r)) && !(await stats()).redirected, toolText(r).slice(0, 70));
 
+// ── the rehearsal flag by any spelling (HS 3559194103)
+const rec = { domain: "example.com", type: "A", content: "192.0.2.1" };
+for (const [label, extra, want] of [["dry_run", { dry_run: true }, true], ["dryRun", { dryRun: true }, true], ["DryRun", { DryRun: true }, true], ["dry-run", { "dry-run": true }, true], ["no flag", {}, false], ["dryRun false", { dryRun: false }, false]]) {
+  r = await post("/mcp", callMsg("create_dns_record", { ...rec, ...extra }), good);
+  ok(`create_dns_record with ${label}: the API ${want ? "is" : "is not"} told it is a dry run`, r.status === 200 && !r.json?.result?.isError && toolText(r).includes(`"sawDryRun": ${want}`), toolText(r).replace(/\s+/g, " ").slice(0, 80));
+}
+r = await post("/mcp", callMsg("create_dns_record", { ...rec, dry_run: false, dryRun: true }), good);
+ok("both spellings sent and they disagree: it is a dry run", r.status === 200 && toolText(r).includes('"sawDryRun": true'));
+for (const k of ["dryrunmode", "simulate", "validateOnly", "preview"]) {
+  r = await post("/mcp", callMsg("create_dns_record", { ...rec, [k]: true }), good);
+  ok(`create_dns_record with unknown \`${k}\`: refused, not run for real`, r.status === 200 && /nothing was done/.test(r.text) && /dry_run/.test(r.text), r.text.slice(0, 70));
+}
+r = await post("/mcp", callMsg("create_dns_record", { ...rec, colour: "blue" }), good);
+ok("an unrelated unknown argument is still dropped and the call runs", r.status === 200 && !r.json?.result?.isError && toolText(r).includes('"sawDryRun": false'));
+r = await post("/mcp/no-topups", callMsg("renew_domain", { domain: "example.com", cost: 100, payWithCard: true, pay_with_card: true }), good);
+ok("a hidden pay-direct argument is not brought back by another spelling", r.status === 200 && !/payWith|pay_with/.test(toolText(r)));
+
 // ── report 2: big replies and open requests
 const many = await Promise.all(new Array(30).fill(0).map(() => post("/mcp", callMsg("mock_call", { path: "slow" }), good)));
 const s200 = many.filter((x) => x.status === 200).length, s429 = many.filter((x) => x.status === 429).length;

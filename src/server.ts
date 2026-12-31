@@ -88,6 +88,44 @@ export function describeIssues(toolName: string, issues: readonly { path: Proper
  * API, so http.ts checks at start-up that the override is in effect and refuses
  * to start if an SDK update has moved it (see assertBoundedValidation).
  */
+/**
+ * An argument the tool does not have is dropped by the validator without a word. For most that is
+ * harmless. For a rehearsal flag it is not: the tools call it `dry_run`, the REST API and its
+ * documentation call it `dryRun`, and a caller that sent `dryRun: true` had it dropped and the
+ * change, or the purchase, made for real (bug bounty HS 3559194103). So before validation:
+ *   - an argument spelled another way (dryRun, DryRun, dry-run) is renamed to the tool's own
+ *     spelling when the tool has that argument and it was not also sent;
+ *   - an argument that still matches nothing and reads like a request not to act is refused,
+ *     because carrying on would do the opposite of what was asked.
+ * Other unknown arguments are still dropped, as before.
+ */
+const snake = (k: string) => k.replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/[-\s]+/g, "_").toLowerCase();
+const NO_ACT = /dry|simulat|validate_?only|preview|rehears|no_?op|test_?(mode|only|run)|check_?only/i;
+function knownSpelling(args: unknown, known: string[], toolName: string): unknown {
+  if (!args || typeof args !== "object" || Array.isArray(args) || !known.length) return args;
+  const src = args as Record<string, unknown>;
+  let out: Record<string, unknown> | null = null;
+  for (const k of Object.keys(src)) {
+    if (known.includes(k)) continue;
+    const s = snake(k);
+    const target = known.includes(s) ? s : known.find((n) => n.replace(/_/g, "") === s.replace(/_/g, ""));
+    if (target && !(target in src)) {
+      out ??= { ...src };
+      out[target] = src[k];
+      delete out[k];
+    } else if (target && NO_ACT.test(s)) {
+      // Sent both ways with different values: if either asks for a rehearsal, it is one.
+      out ??= { ...src };
+      out[target] = src[target] === true || src[k] === true;
+      delete out[k];
+    } else if (NO_ACT.test(s)) {
+      const has = known.includes("dry_run");
+      throw new McpError(ErrorCode.InvalidParams, `${toolName} has no argument \`${k.slice(0, 40)}\`, so nothing was done. ${has ? "To rehearse this call without changing anything, send `dry_run: true`." : "This tool has no rehearsal mode."}`);
+    }
+  }
+  return out ?? args;
+}
+
 function boundValidation(server: McpServer): void {
   const shapes = new WeakMap<object, z.ZodType>();
   (server as unknown as { validateToolInput: unknown }).validateToolInput = async (
@@ -102,6 +140,7 @@ function boundValidation(server: McpServer): void {
       zodSchema = typeof (schema as z.ZodType).safeParseAsync === "function" ? (schema as z.ZodType) : z.object(schema as Record<string, z.ZodType>);
       shapes.set(schema as object, zodSchema);
     }
+    args = knownSpelling(args, Object.keys((zodSchema as unknown as { shape?: Record<string, unknown> }).shape ?? {}), String(toolName));
     const parsed = await zodSchema.safeParseAsync(args ?? {});
     if (!parsed.success) throw new McpError(ErrorCode.InvalidParams, describeIssues(String(toolName), parsed.error.issues));
     return parsed.data;

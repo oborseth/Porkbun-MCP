@@ -31,7 +31,8 @@ http.createServer((req, res) => {
     if (u.startsWith("/api/json/v3/mock/redirect")) { res.writeHead(307, { location: "http://127.0.0.1:9001/api/json/v3/mock/redirected" }); return res.end(); }
     if (u.startsWith("/api/json/v3/mock/slow")) return setTimeout(() => j({ status: "SUCCESS" }), 2500);
     if (u.startsWith("/api/json/v3/apikey/") || u.startsWith("/api/json/v3/mock")) { publicCalls.push({ u, caller: req.headers["x-porkbun-connector-caller"] || null }); return j({ status: "SUCCESS", authUrl: "https://example/x", requestToken: "t".repeat(20) }); }
-    return j({ status: "SUCCESS", path: u, domains: [] });
+    let sent = {}; try { sent = JSON.parse(b || "{}"); } catch {}
+    return j({ status: "SUCCESS", path: u, domains: [], sawDryRun: sent.dryRun === true });
   });
 }).listen(9001, "127.0.0.1");
 function createId(s) { let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) >>> 0; return h.toString(16).padStart(8, "0") + "abcdef01"; }
